@@ -1,0 +1,54 @@
+name: stack-probe
+
+# Checks the windowing/rendering stack on real Windows and macOS machines:
+# translucency, rounded corners, compositing, RSS and idle CPU.
+on:
+  push:
+    branches: ["claude/**", "main"]
+  workflow_dispatch:
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x64
+          - os: macos-latest
+            label: macos-arm64
+          - os: macos-15-intel
+            label: macos-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustc --version
+
+      - name: Build probe (release)
+        run: cargo build --release --example stack_probe
+
+      - name: Unit tests (release)
+        run: cargo test --release
+
+      - name: Probe softbuffer presenter
+        timeout-minutes: 3
+        shell: bash
+        run: ./target/release/examples/stack_probe softbuffer --idle-secs 10 --out probe-out
+
+      - name: Probe native presenter
+        timeout-minutes: 3
+        shell: bash
+        run: ./target/release/examples/stack_probe native --idle-secs 10 --out probe-out
+
+      - name: Binary size
+        shell: bash
+        run: ls -l target/release/examples/ | grep stack_probe
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-${{ matrix.label }}
+          path: probe-out/
