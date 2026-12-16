@@ -8,7 +8,7 @@
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use self::windows::{process, system, window};
+pub use self::windows::{glyphs, process, system, window};
 
 #[cfg(target_os = "macos")]
 mod macos;

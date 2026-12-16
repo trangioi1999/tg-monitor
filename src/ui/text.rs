@@ -61,6 +61,9 @@ const SUBPIXEL_STEPS: f32 = 4.0;
 
 pub struct TextEngine {
     fonts: [Option<FontRef<'static>>; 4],
+    /// Windows: glyph pixels from DirectWrite (layout stays with ab_glyph).
+    #[cfg(windows)]
+    dwrite: Option<crate::platform::glyphs::GlyphRasterizer>,
     cache: HashMap<GlyphKey, Coverage>,
     /// Slight coverage boost: grayscale AA on a dark background otherwise looks thin.
     gamma: [u8; 256],
@@ -81,13 +84,15 @@ fn map_file(path: &str, mapped: &mut Vec<(String, &'static [u8])>) -> Option<&'s
     Some(bytes)
 }
 
-fn open(spec: &FontSpec, mapped: &mut Vec<(String, &'static [u8])>) -> Option<FontRef<'static>> {
+type Loaded = (FontRef<'static>, FontSpec);
+
+fn open(spec: &FontSpec, mapped: &mut Vec<(String, &'static [u8])>) -> Option<Loaded> {
     let bytes = map_file(&spec.path, mapped)?;
     let mut font = FontRef::try_from_slice_and_index(bytes, spec.index).ok()?;
     if let Some(w) = spec.weight {
         font.set_variation(b"wght", w);
     }
-    Some(font)
+    Some((font, spec.clone()))
 }
 
 impl TextEngine {
@@ -114,12 +119,30 @@ impl TextEngine {
         if reg.is_none() {
             tracing::warn!("no usable system font found; text will not be drawn");
         }
+        let slots = [reg, semi, bold, mono];
+        // DirectWrite renders a static face from its file; a variable font at a
+        // chosen weight stays with ab_glyph so both agree on the glyph shapes.
+        #[cfg(windows)]
+        let dwrite = {
+            let files: Vec<Option<(String, u32)>> = slots
+                .iter()
+                .map(|s| {
+                    s.as_ref()
+                        .filter(|(_, spec)| spec.weight.is_none())
+                        .map(|(_, spec)| (spec.path.clone(), spec.index))
+                })
+                .collect();
+            crate::platform::glyphs::GlyphRasterizer::new(&files)
+        };
+        let [reg, semi, bold, mono] = slots.map(|s| s.map(|(f, _)| f));
         let mut gamma = [0u8; 256];
         for (i, g) in gamma.iter_mut().enumerate() {
             *g = ((i as f32 / 255.0).powf(0.82) * 255.0).round() as u8;
         }
         TextEngine {
             fonts: [reg, semi, bold, mono],
+            #[cfg(windows)]
+            dwrite,
             cache: HashMap::new(),
             gamma,
         }
@@ -233,7 +256,21 @@ impl TextEngine {
                 sub_x: sub,
             };
             let gamma = &self.gamma;
+            #[cfg(windows)]
+            let dwrite = self.dwrite.as_ref();
             let cov = self.cache.entry(key).or_insert_with(|| {
+                #[cfg(windows)]
+                if let Some(m) =
+                    dwrite.and_then(|d| d.rasterize(font_idx as usize, gid.0, size_px, sub as f32 / SUBPIXEL_STEPS))
+                {
+                    return Coverage {
+                        left: m.left,
+                        top: m.top,
+                        w: m.w,
+                        h: m.h,
+                        data: m.data.iter().map(|&c| gamma[c as usize]).collect(),
+                    };
+                }
                 let glyph = gid.with_scale_and_position(scale, point(sub as f32 / SUBPIXEL_STEPS, 0.0));
                 match font.outline_glyph(glyph) {
                     Some(og) => {
