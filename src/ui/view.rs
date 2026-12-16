@@ -284,7 +284,10 @@ fn reset_of(w: &UsageWindow, now: SystemTime) -> String {
 
 fn meter_for(w: &UsageWindow, now: SystemTime) -> MeterView {
     let label = match w.period {
-        UsagePeriod::FiveHours => "5 hours".to_string(),
+        // A model family's own window ("Gemini 5h") keeps its name.
+        UsagePeriod::FiveHours if !w.label.starts_with("Gemini") && !w.label.starts_with("Claude/GPT") => {
+            "5 hours".to_string()
+        }
         UsagePeriod::Weekly if w.label == "Weekly" => "Week".to_string(),
         _ => w.label.to_string(),
     };
@@ -565,6 +568,24 @@ impl ViewModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn family_windows_keep_their_names() {
+        let w = |label: &'static str| UsageWindow {
+            label,
+            period: UsagePeriod::FiveHours,
+            used: None,
+            limit: None,
+            percentage: 10.0,
+            resets_at: None,
+            reset_label: None,
+            source: UsageSource::AntigravityLocal,
+        };
+        let now = SystemTime::now();
+        assert_eq!(meter_for(&w("Gemini 5h"), now).label, "Gemini 5h");
+        assert_eq!(meter_for(&w("Claude/GPT 5h"), now).label, "Claude/GPT 5h");
+        assert_eq!(meter_for(&w("Session"), now).label, "5 hours");
+    }
     use crate::core::state::{Activity, SelfMetrics, UsageSource};
 
     fn status(id: ProviderId, name: &'static str, sessions: u32, usage: UsageState) -> ProviderStatus {
