@@ -5,40 +5,43 @@
 
 use std::path::PathBuf;
 
-use ai_monitor::platform;
+use tg_monitor::platform;
 
 const HELP: &str = "\
-Rust AI Monitor: floating widget for AI coding agents
+TG Monitor: floating widget for AI coding agents
 
 USAGE:
-    ai-monitor                    Start the widget
-    ai-monitor statusline [--chain <command>]
+    tg-monitor                    Start the widget
+    tg-monitor statusline [--chain <command>]
                                   Claude Code statusLine bridge (reads JSON on stdin)
-    ai-monitor --bench <secs>     Run the widget, then print resource measurements as JSON
-    ai-monitor --scan             Print detected agent processes and session counts as JSON
-    ai-monitor --version
+    tg-monitor --bench <secs>     Run the widget, then print resource measurements as JSON
+    tg-monitor --scan             Print detected agent processes and session counts as JSON
+    tg-monitor --version
 
 ENVIRONMENT:
-    AI_MONITOR_DATA_DIR           Override the data directory
+    TG_MONITOR_DATA_DIR           Override the data directory
 ";
 
 fn data_dir() -> PathBuf {
-    std::env::var_os("AI_MONITOR_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(platform::system::data_dir)
+    if let Some(dir) = std::env::var_os("TG_MONITOR_DATA_DIR").or_else(|| std::env::var_os("AI_MONITOR_DATA_DIR")) {
+        return PathBuf::from(dir);
+    }
+    let dir = platform::system::data_dir();
+    tg_monitor::storage::migrate_data_dir(&dir, platform::system::LEGACY_DIR_NAME);
+    dir
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let data_dir = data_dir();
     match args.first().map(String::as_str) {
-        Some("statusline") => std::process::exit(ai_monitor::providers::claude::statusline::run(&data_dir, &args[1..])),
+        Some("statusline") => std::process::exit(tg_monitor::providers::claude::statusline::run(&data_dir, &args[1..])),
         Some("--scan") => {
-            let settings = ai_monitor::storage::settings::SettingsStore::new(&data_dir).load();
-            let report = ai_monitor::core::scheduler::scan_report(&settings);
+            let settings = tg_monitor::storage::settings::SettingsStore::new(&data_dir).load();
+            let report = tg_monitor::core::scheduler::scan_report(&settings);
             println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
         }
-        Some("--version" | "-V") => println!("ai-monitor {}", env!("CARGO_PKG_VERSION")),
+        Some("--version" | "-V") => println!("tg-monitor {}", env!("CARGO_PKG_VERSION")),
         Some("--help" | "-h") => print!("{HELP}"),
         _ => {
             let bench = args

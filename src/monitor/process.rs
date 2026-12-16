@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn sessions_ignore_processes_spawned_by_this_app() {
         let table = ProcessTable::new(vec![
-            p(100, 1, "ai-monitor"),
+            p(100, 1, "tg-monitor"),
             p(101, 100, "kiro-cli"),
             p(102, 101, "kiro-cli-chat"),
             p(200, 1, "kiro-cli"),

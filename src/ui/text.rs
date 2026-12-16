@@ -31,6 +31,15 @@ impl FontSpec {
     }
 }
 
+/// Font candidates per face. The first loadable candidate of each list is used.
+#[derive(Debug, Clone, Default)]
+pub struct FontSet {
+    pub regular: Vec<FontSpec>,
+    pub semibold: Vec<FontSpec>,
+    pub bold: Vec<FontSpec>,
+    pub mono: Vec<FontSpec>,
+}
+
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
 struct GlyphKey {
     font: u8,
@@ -51,7 +60,7 @@ const MAX_CACHED_GLYPHS: usize = 768;
 const SUBPIXEL_STEPS: f32 = 4.0;
 
 pub struct TextEngine {
-    fonts: [Option<FontRef<'static>>; 2],
+    fonts: [Option<FontRef<'static>>; 4],
     cache: HashMap<GlyphKey, Coverage>,
     /// Slight coverage boost: grayscale AA on a dark background otherwise looks thin.
     gamma: [u8; 256],
@@ -82,11 +91,23 @@ fn open(spec: &FontSpec, mapped: &mut Vec<(String, &'static [u8])>) -> Option<Fo
 }
 
 impl TextEngine {
-    /// Uses the first loadable candidate for each weight. Semibold falls back to regular.
-    pub fn load(regular: &[FontSpec], semibold: &[FontSpec]) -> TextEngine {
+    /// Uses the first loadable candidate for each face. Semibold falls back to regular,
+    /// bold to semibold, and mono to regular.
+    pub fn load(set: &FontSet) -> TextEngine {
         let mut mapped = Vec::new();
-        let reg = regular.iter().find_map(|s| open(s, &mut mapped));
-        let semi = semibold
+        let reg = set.regular.iter().find_map(|s| open(s, &mut mapped));
+        let semi = set
+            .semibold
+            .iter()
+            .find_map(|s| open(s, &mut mapped))
+            .or_else(|| reg.clone());
+        let bold = set
+            .bold
+            .iter()
+            .find_map(|s| open(s, &mut mapped))
+            .or_else(|| semi.clone());
+        let mono = set
+            .mono
             .iter()
             .find_map(|s| open(s, &mut mapped))
             .or_else(|| reg.clone());
@@ -98,7 +119,7 @@ impl TextEngine {
             *g = ((i as f32 / 255.0).powf(0.82) * 255.0).round() as u8;
         }
         TextEngine {
-            fonts: [reg, semi],
+            fonts: [reg, semi, bold, mono],
             cache: HashMap::new(),
             gamma,
         }
@@ -112,12 +133,20 @@ impl TextEngine {
         let idx = match weight {
             Weight::Regular => 0,
             Weight::Semibold => 1,
+            Weight::Bold => 2,
+            Weight::Mono => 3,
         };
         self.fonts[idx].as_ref().map(|f| (idx as u8, f))
     }
 
+    /// `size_px` is the em size in pixels, as in CSS. `PxScale` is relative to the
+    /// font's height (ascent − descent), so convert. (`pt_to_px_scale` would also
+    /// multiply by 96/72 and draw everything a third too large.)
     fn scale_for(font: &FontRef<'static>, size_px: f32) -> PxScale {
-        font.pt_to_px_scale(size_px).unwrap_or(PxScale::from(size_px))
+        match font.units_per_em() {
+            Some(upem) if upem > 0.0 => PxScale::from(size_px * font.height_unscaled() / upem),
+            _ => PxScale::from(size_px),
+        }
     }
 
     /// Glyphs with their pen x offsets, kerned.
@@ -283,8 +312,7 @@ mod tests {
     use super::*;
 
     fn engine() -> Option<TextEngine> {
-        let (reg, semi) = crate::platform::system::font_specs();
-        let e = TextEngine::load(&reg, &semi);
+        let e = TextEngine::load(&crate::platform::system::font_specs());
         e.has_font().then_some(e)
     }
 
@@ -294,9 +322,9 @@ mod tests {
             eprintln!("no system font on this host; skipping");
             return;
         };
-        let w = e.measure("AI Monitor", 17.0, Weight::Semibold);
+        let w = e.measure("TG Monitor", 17.0, Weight::Semibold);
         assert!(w > 50.0 && w < 150.0, "width {w}");
-        assert!(e.measure("AI Monitor", 34.0, Weight::Semibold) > w * 1.8);
+        assert!(e.measure("TG Monitor", 34.0, Weight::Semibold) > w * 1.8);
         let fitted = e.fit(
             "Not connected. Use the tray menu to set up Claude usage",
             12.0,

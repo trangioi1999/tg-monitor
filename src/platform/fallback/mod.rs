@@ -9,7 +9,23 @@ pub mod system {
             .map(PathBuf::from)
             .or_else(|| super::super::home_dir().map(|h| h.join(".config")))
             .unwrap_or_else(std::env::temp_dir)
-            .join("rust-ai-monitor")
+            .join("tg-monitor")
+    }
+
+    /// Data folder name of the older AI Monitor build, next to `data_dir()`.
+    pub const LEGACY_DIR_NAME: &str = "rust-ai-monitor";
+
+    pub fn migrate_legacy_autostart() {}
+
+    /// Whole-machine CPU jiffies as (busy, total), from `/proc/stat` where it exists.
+    pub fn cpu_times() -> Option<(u64, u64)> {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let line = stat.lines().next()?.strip_prefix("cpu ")?;
+        let v: Vec<u64> = line.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        let total: u64 = v.iter().sum();
+        // idle + iowait
+        let idle = v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0);
+        Some((total.saturating_sub(idle), total))
     }
 
     pub fn self_memory_bytes() -> Option<u64> {
@@ -44,26 +60,35 @@ pub mod system {
         0
     }
 
-    pub fn font_specs() -> (Vec<crate::ui::text::FontSpec>, Vec<crate::ui::text::FontSpec>) {
-        use crate::ui::text::FontSpec;
-        let reg = [
-            "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        ];
-        let semi = [
-            "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
-        ];
-        (
-            reg.iter().map(|p| FontSpec::new(*p, 0, None)).collect(),
-            semi.iter().map(|p| FontSpec::new(*p, 0, None)).collect(),
-        )
+    pub fn font_specs() -> crate::ui::text::FontSet {
+        use crate::ui::text::{FontSet, FontSpec};
+        let list = |paths: &[&str]| paths.iter().map(|p| FontSpec::new(*p, 0, None)).collect();
+        FontSet {
+            regular: list(&[
+                "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            ]),
+            semibold: list(&[
+                "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
+            ]),
+            bold: list(&[
+                "/usr/share/fonts/opentype/inter/Inter-Bold.otf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            ]),
+            mono: list(&[
+                "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            ]),
+        }
     }
 }
 

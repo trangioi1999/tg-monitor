@@ -203,7 +203,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn runs_cli_and_parses_result() {
-        let dir = std::env::temp_dir().join(format!("ai-monitor-kiro-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tg-monitor-kiro-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fake = dir.join("kiro-cli");
         std::fs::write(&fake, "#!/bin/sh\nprintf 'KIRO PRO\\nMonthly credits:\\n 65%% (resets on 01/01)\\n(650 of 1000 covered in plan)\\n'\n").unwrap();

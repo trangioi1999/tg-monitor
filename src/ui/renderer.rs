@@ -13,20 +13,51 @@ pub struct Renderer {
 }
 
 pub fn rounded_rect(r: Rect, radius: f32) -> Option<tiny_skia::Path> {
+    rounded_rect_corners(r, [radius; 4])
+}
+
+/// Radii: top-left, top-right, bottom-right, bottom-left.
+pub fn rounded_rect_corners(r: Rect, radii: [f32; 4]) -> Option<tiny_skia::Path> {
     let (x, y, w, h) = (r.x, r.y, r.w, r.h);
-    let rad = radius.min(w / 2.0).min(h / 2.0).max(0.0);
-    let k = 0.552_284_8 * rad;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let [tl, tr, br, bl] = radii.map(|v| v.min(w / 2.0).min(h / 2.0).max(0.0));
+    const K: f32 = 0.552_284_8;
     let mut pb = PathBuilder::new();
-    pb.move_to(x + rad, y);
-    pb.line_to(x + w - rad, y);
-    pb.cubic_to(x + w - rad + k, y, x + w, y + rad - k, x + w, y + rad);
-    pb.line_to(x + w, y + h - rad);
-    pb.cubic_to(x + w, y + h - rad + k, x + w - rad + k, y + h, x + w - rad, y + h);
-    pb.line_to(x + rad, y + h);
-    pb.cubic_to(x + rad - k, y + h, x, y + h - rad + k, x, y + h - rad);
-    pb.line_to(x, y + rad);
-    pb.cubic_to(x, y + rad - k, x + rad - k, y, x + rad, y);
+    pb.move_to(x + tl, y);
+    pb.line_to(x + w - tr, y);
+    pb.cubic_to(x + w - tr + K * tr, y, x + w, y + tr - K * tr, x + w, y + tr);
+    pb.line_to(x + w, y + h - br);
+    pb.cubic_to(
+        x + w,
+        y + h - br + K * br,
+        x + w - br + K * br,
+        y + h,
+        x + w - br,
+        y + h,
+    );
+    pb.line_to(x + bl, y + h);
+    pb.cubic_to(x + bl - K * bl, y + h, x, y + h - bl + K * bl, x, y + h - bl);
+    pb.line_to(x, y + tl);
+    pb.cubic_to(x, y + tl - K * tl, x + tl - K * tl, y, x + tl, y);
     pb.close();
+    pb.finish()
+}
+
+/// An arc from 12 o'clock, clockwise, as a polyline fine enough for any widget size.
+fn arc(cx: f32, cy: f32, r: f32, fraction: f32) -> Option<tiny_skia::Path> {
+    let steps = ((fraction * 96.0).ceil() as usize).max(2);
+    let mut pb = PathBuilder::new();
+    for i in 0..=steps {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * fraction * i as f32 / steps as f32;
+        let (px, py) = (cx + r * a.cos(), cy + r * a.sin());
+        if i == 0 {
+            pb.move_to(px, py);
+        } else {
+            pb.line_to(px, py);
+        }
+    }
     pb.finish()
 }
 
@@ -75,6 +106,59 @@ impl Renderer {
                 Item::Fill { rect, radius, color } => {
                     if let Some(p) = rounded_rect(*rect, *radius) {
                         pm.fill_path(&p, &paint(*color), FillRule::Winding, t, None);
+                    }
+                }
+                Item::FillCorners { rect, radii, color } => {
+                    if let Some(p) = rounded_rect_corners(*rect, *radii) {
+                        pm.fill_path(&p, &paint(*color), FillRule::Winding, t, None);
+                    }
+                }
+                Item::Shadow {
+                    rect,
+                    radius,
+                    color,
+                    blur,
+                    dy,
+                } => {
+                    // A cheap blur: stacked, slightly larger translucent rounded rects.
+                    const LAYERS: usize = 8;
+                    for i in 0..LAYERS {
+                        let k = i as f32 / LAYERS as f32;
+                        let grow = blur * (1.0 - k);
+                        let r = Rect::new(
+                            rect.x - grow,
+                            rect.y - grow + dy,
+                            rect.w + 2.0 * grow,
+                            rect.h + 2.0 * grow,
+                        );
+                        let a = (color.3 as f32 / LAYERS as f32 * (0.35 + k)).round() as u8;
+                        if let Some(p) = rounded_rect(r, radius + grow) {
+                            pm.fill_path(&p, &paint(color.with_alpha(a)), FillRule::Winding, t, None);
+                        }
+                    }
+                }
+                Item::Ring {
+                    cx,
+                    cy,
+                    r,
+                    width,
+                    fraction,
+                    color,
+                    track,
+                } => {
+                    let s = Stroke {
+                        width: *width,
+                        line_cap: LineCap::Round,
+                        ..Stroke::default()
+                    };
+                    if let Some(p) = PathBuilder::from_circle(*cx, *cy, *r) {
+                        pm.stroke_path(&p, &paint(*track), &s, t, None);
+                    }
+                    let f = fraction.clamp(0.0, 1.0);
+                    if f > 0.0
+                        && let Some(p) = arc(*cx, *cy, *r, f)
+                    {
+                        pm.stroke_path(&p, &paint(*color), &s, t, None);
                     }
                 }
                 Item::Stroke {
@@ -173,13 +257,14 @@ mod tests {
     use super::*;
     use crate::core::config::{Settings, WindowMode};
     use crate::core::state::Snapshot;
-    use crate::ui::scene;
+    use crate::ui::scene::ApproxMeasure;
+    use crate::ui::theme::{DARK, LIGHT};
     use crate::ui::view::ViewModel;
+    use crate::ui::widget::{WidgetState, build};
 
     #[test]
     fn renders_rounded_translucent_window_at_any_scale() {
-        let (reg, semi) = crate::platform::system::font_specs();
-        let mut text = TextEngine::load(&reg, &semi);
+        let mut text = TextEngine::load(&crate::platform::system::font_specs());
         let vm = ViewModel::build(
             &Snapshot::empty(crate::core::scheduler::initial_statuses(&Settings::default())),
             &Settings::default(),
@@ -188,14 +273,14 @@ mod tests {
         );
         let mut r = Renderer::new();
         for scale in [1.0f32, 1.25, 2.0] {
-            for mode in [WindowMode::Expanded, WindowMode::Compact] {
-                let s = scene::build(mode, &vm, None, &text);
+            for (mode, pal) in [(WindowMode::Expanded, &DARK), (WindowMode::Compact, &LIGHT)] {
+                let s = build(&vm, &WidgetState::new(mode), pal, &ApproxMeasure);
                 let pm = r.render(&s, scale, &mut text);
                 assert_eq!((pm.width(), pm.height()), pixel_size(&s, scale));
                 // Rounded corner: the very corner pixel is fully transparent.
                 assert_eq!(pm.pixel(0, 0).unwrap().alpha(), 0);
-                // Body: translucent background, not opaque.
-                let c = pm.pixel(pm.width() / 2, (pm.height() as f32 * 0.5) as u32 + 2).unwrap();
+                // Body: the panel is nearly opaque.
+                let c = pm.pixel(pm.width() / 2, pm.height() / 2).unwrap();
                 assert!(c.alpha() > 200, "body alpha {}", c.alpha());
             }
         }

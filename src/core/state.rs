@@ -130,7 +130,7 @@ impl UsageState {
 /// button on its row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupAction {
-    /// Add AI Monitor's status line bridge to Claude Code's settings.
+    /// Add TG Monitor's status line bridge to Claude Code's settings.
     ConnectClaude,
     /// Kiro is on this machine, but its CLI (the usage source) is not.
     InstallKiroCli,
@@ -172,11 +172,22 @@ pub struct SelfMetrics {
     pub cpu_percent: f32,
 }
 
+/// The whole machine's load, for the widget's bottom bar.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MachineMetrics {
+    /// CPU busy time over the last scan interval, all cores (0–100). `None` until
+    /// two samples exist.
+    pub cpu_percent: Option<f32>,
+    pub memory_used: u64,
+    pub memory_total: u64,
+}
+
 /// Everything the UI needs, produced by the monitor worker.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub providers: Vec<ProviderStatus>,
     pub metrics: SelfMetrics,
+    pub machine: MachineMetrics,
     pub taken_at: SystemTime,
     /// Duration of the last process scan, for diagnostics and the bench report.
     pub scan_duration: Duration,
@@ -187,6 +198,7 @@ impl Snapshot {
         Snapshot {
             providers,
             metrics: SelfMetrics::default(),
+            machine: MachineMetrics::default(),
             taken_at: SystemTime::now(),
             scan_duration: Duration::ZERO,
         }

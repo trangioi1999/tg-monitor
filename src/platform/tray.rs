@@ -7,7 +7,7 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::core::config::{Settings, WindowMode};
+use crate::core::config::{SIZES, Settings, WindowMode};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MenuCommand {
@@ -18,12 +18,11 @@ pub enum MenuCommand {
     ToggleLaunchAtLogin,
     Size(f32),
     Refresh,
+    OpenSettings,
     ClaudeSetup,
     OpenDataFolder,
     Quit,
 }
-
-pub const SIZES: [(&str, f32); 3] = [("Small", 0.85), ("Normal", 1.0), ("Large", 1.2)];
 
 pub struct AppMenu {
     pub menu: Menu,
@@ -34,6 +33,7 @@ pub struct AppMenu {
     login: CheckMenuItem,
     sizes: Vec<(CheckMenuItem, f32)>,
     refresh: MenuItem,
+    settings: MenuItem,
     claude_setup: MenuItem,
     open_data: MenuItem,
     quit: MenuItem,
@@ -62,9 +62,10 @@ impl AppMenu {
                 .map(|(name, s)| (CheckMenuItem::new(*name, true, false, None), *s))
                 .collect(),
             refresh: MenuItem::new("Refresh now", true, None),
+            settings: MenuItem::new("Settings…", true, None),
             claude_setup: MenuItem::new("Connect Claude usage…", true, None),
             open_data: MenuItem::new("Open data folder", true, None),
-            quit: MenuItem::new("Quit AI Monitor", true, None),
+            quit: MenuItem::new("Quit TG Monitor", true, None),
         };
         let size_menu = Submenu::new("Widget size", true);
         for (item, _) in &m.sizes {
@@ -81,6 +82,7 @@ impl AppMenu {
             &m.login,
             &sep(),
             &m.refresh,
+            &m.settings,
             &m.claude_setup,
             &m.open_data,
             &sep(),
@@ -121,6 +123,8 @@ impl AppMenu {
             MenuCommand::ToggleLaunchAtLogin
         } else if is(self.refresh.id()) {
             MenuCommand::Refresh
+        } else if is(self.settings.id()) {
+            MenuCommand::OpenSettings
         } else if is(self.claude_setup.id()) {
             MenuCommand::ClaudeSetup
         } else if is(self.open_data.id()) {
@@ -140,7 +144,7 @@ pub fn build_tray(menu: &Menu) -> Option<TrayIcon> {
     let icon = tray_icon::Icon::from_rgba(rgba, size, size).ok()?;
     let builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
-        .with_tooltip("AI Monitor");
+        .with_tooltip("TG Monitor");
     #[cfg(target_os = "macos")]
     let builder = if template {
         builder.with_icon_templated(icon)

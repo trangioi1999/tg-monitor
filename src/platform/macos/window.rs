@@ -11,9 +11,10 @@ use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage, NSView, NSWindow, NSWindowCollectionBehavior,
 };
-use objc2_foundation::{NSSize, NSString};
+use objc2_foundation::NSSize;
 use tiny_skia::Pixmap;
 use tray_icon::menu::{ContextMenu, Menu};
+use winit::dpi::PhysicalPosition;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes};
 
@@ -32,6 +33,9 @@ fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
     ns_view(window)?.window()
 }
 
+/// The shell resizes the window before presenting.
+pub const RESIZE_BY_PRESENT: bool = false;
+
 pub struct Presenter;
 
 impl Presenter {
@@ -39,7 +43,9 @@ impl Presenter {
         Presenter
     }
 
-    pub fn present(&mut self, window: &Window, pm: &Pixmap) {
+    /// Shows the pixmap, and moves the window's top-left to `pos` (physical) in the
+    /// same run loop turn when given. The shell sizes the window to the pixmap.
+    pub fn present(&mut self, window: &Window, pm: &Pixmap, pos: Option<PhysicalPosition<i32>>) {
         let Some(view) = ns_view(window) else { return };
         let scale = window.scale_factor();
         let (w, h) = (pm.width() as isize, pm.height() as isize);
@@ -75,15 +81,12 @@ impl Presenter {
                 layer.setContentsScale(scale);
             }
         }
+        if let Some(p) = pos {
+            window.set_outer_position(p);
+        }
         // The window shadow follows the alpha shape. Recompute it for the new content.
         if let Some(win) = view.window() {
             win.invalidateShadow();
-        }
-    }
-
-    pub fn set_tooltip(&mut self, window: &Window, text: &str) {
-        if let Some(view) = ns_view(window) {
-            view.setToolTip(Some(&NSString::from_str(text)));
         }
     }
 }

@@ -14,7 +14,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use super::process::{
     INTERPRETERS, ProcessInfo, ProcessTable, bundle_of, normalize_name, normalize_path, script_from_args,
 };
-use crate::core::state::SelfMetrics;
+use crate::core::state::{MachineMetrics, SelfMetrics};
 
 pub struct ProcessScanner {
     sys: System,
@@ -22,6 +22,8 @@ pub struct ProcessScanner {
     cores: f32,
     /// Interpreter PIDs whose command line has already been read.
     cmd_loaded: std::collections::HashSet<Pid>,
+    /// Previous whole-machine (busy, total) CPU times.
+    cpu_prev: Option<(u64, u64)>,
     pub last_scan: Duration,
 }
 
@@ -35,6 +37,7 @@ impl ProcessScanner {
             self_pid,
             cores,
             cmd_loaded: Default::default(),
+            cpu_prev: None,
             last_scan: Duration::ZERO,
         })
     }
@@ -106,6 +109,24 @@ impl ProcessScanner {
         ProcessTable::new(list)
     }
 
+    /// The whole machine's CPU since the previous call, and its memory now.
+    pub fn machine_metrics(&mut self) -> MachineMetrics {
+        self.sys.refresh_memory();
+        let now = crate::platform::system::cpu_times();
+        let cpu_percent = match (self.cpu_prev, now) {
+            (Some((b0, t0)), Some((b1, t1))) if t1 > t0 => {
+                Some((b1.saturating_sub(b0) as f64 / (t1 - t0) as f64 * 100.0).clamp(0.0, 100.0) as f32)
+            }
+            _ => None,
+        };
+        self.cpu_prev = now;
+        MachineMetrics {
+            cpu_percent,
+            memory_used: self.sys.used_memory(),
+            memory_total: self.sys.total_memory(),
+        }
+    }
+
     /// Memory and CPU of this process since the previous call.
     pub fn self_metrics(&mut self) -> SelfMetrics {
         self.sys.refresh_processes_specifics(
@@ -142,5 +163,12 @@ mod tests {
         assert!(!me.name.ends_with(".exe"));
         let m = s.self_metrics();
         assert!(m.memory_bytes > 0);
+        let first = s.machine_metrics();
+        assert!(first.memory_total > 0 && first.memory_used <= first.memory_total);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let second = s.machine_metrics();
+        if let Some(cpu) = second.cpu_percent {
+            assert!((0.0..=100.0).contains(&cpu));
+        }
     }
 }

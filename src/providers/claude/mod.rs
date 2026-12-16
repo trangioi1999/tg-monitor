@@ -85,7 +85,13 @@ impl Provider for ClaudeProvider {
         }
         if settings_changed || self.force {
             self.settings_mtime = settings_mtime;
-            self.connected = self.settings_file.as_deref().is_some_and(connect::is_connected);
+            // Connected means: Claude Code runs this executable's bridge. A bridge left
+            // by a copy that moved (or by the older AI Monitor build) needs Connect again.
+            let exe = std::env::current_exe().ok();
+            self.connected = match (self.settings_file.as_deref(), exe.as_deref()) {
+                (Some(f), Some(exe)) => connect::is_connected_to(f, exe),
+                _ => false,
+            };
         }
         self.force = false;
         self.seen_mtime = mtime;
@@ -118,7 +124,7 @@ mod tests {
 
     #[test]
     fn picks_up_bridge_file_changes() {
-        let dir = std::env::temp_dir().join(format!("ai-monitor-claude-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tg-monitor-claude-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut p = ClaudeProvider::new();
         p.settings_file = Some(dir.join("settings.json"));

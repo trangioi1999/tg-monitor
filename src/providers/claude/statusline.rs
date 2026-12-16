@@ -1,4 +1,4 @@
-//! Claude Code statusLine bridge (`ai-monitor statusline`).
+//! Claude Code statusLine bridge (`tg-monitor statusline`).
 //!
 //! Claude Code pipes a documented JSON payload to the configured `statusLine.command`
 //! (<https://code.claude.com/docs/en/statusline>). For subscribers it includes
@@ -119,7 +119,7 @@ pub fn default_status_text(input: &StatusLineInput) -> String {
     parts.join(" · ")
 }
 
-/// Entry point of `ai-monitor statusline [--chain <command>]`.
+/// Entry point of `tg-monitor statusline [--chain <command>]`.
 /// It writes the bridge file, then prints the status line, or passes through
 /// the output of the user's previous statusline command.
 pub fn run(data_dir: &Path, args: &[String]) -> i32 {
@@ -272,8 +272,8 @@ mod tests {
 
     #[test]
     fn snippet_quotes_paths_with_spaces() {
-        let s = settings_snippet(Path::new("/Applications/AI Monitor.app/Contents/MacOS/ai-monitor"));
-        assert!(s.contains(r#"\"/Applications/AI Monitor.app/Contents/MacOS/ai-monitor\" statusline"#));
+        let s = settings_snippet(Path::new("/Applications/TG Monitor.app/Contents/MacOS/tg-monitor"));
+        assert!(s.contains(r#"\"/Applications/TG Monitor.app/Contents/MacOS/tg-monitor\" statusline"#));
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["statusLine"]["type"], "command");
     }

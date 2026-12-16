@@ -1,6 +1,7 @@
-//! Platform-agnostic widget controller: pointer input → actions.
+//! Platform-agnostic pointer controller: pointer input → actions.
 //! The platform shell feeds it logical coordinates and carries out the actions.
-//! Keeping this pure makes the window behaviour unit-testable.
+//! Keeping this pure makes the window behaviour unit-testable. One controller is
+//! used per window (widget, gear menu, settings); only the widget is draggable.
 
 use crate::core::config::WindowMode;
 use crate::core::state::ProviderId;
@@ -15,10 +16,8 @@ pub enum Action {
     Redraw,
     /// Hand the drag over to the OS window manager (button still held).
     StartDrag,
-    SetMode(WindowMode),
-    ShowSettingsMenu,
-    /// Run the setup action offered on this provider's row (Connect, Sign in, …).
-    Setup(ProviderId),
+    /// A press and release on the same target (`None`: on the background).
+    Click(Option<Hit>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -30,25 +29,31 @@ struct Press {
 
 #[derive(Debug)]
 pub struct Controller {
-    pub mode: WindowMode,
     pub hover: Option<Hit>,
+    draggable: bool,
     press: Option<Press>,
     cursor: (f32, f32),
 }
 
 impl Controller {
-    pub fn new(mode: WindowMode) -> Controller {
+    pub fn new(draggable: bool) -> Controller {
         Controller {
-            mode,
             hover: None,
+            draggable,
             press: None,
             cursor: (-1.0, -1.0),
         }
     }
 
+    pub fn cursor(&self) -> (f32, f32) {
+        self.cursor
+    }
+
     pub fn pointer_moved(&mut self, x: f32, y: f32, scene: &Scene) -> Option<Action> {
         self.cursor = (x, y);
-        if let Some(p) = self.press {
+        if let Some(p) = self.press
+            && self.draggable
+        {
             let moved = ((x - p.x).powi(2) + (y - p.y).powi(2)).sqrt();
             if moved >= DRAG_THRESHOLD {
                 // Any press can become a drag, even one that started on a button,
@@ -81,7 +86,7 @@ impl Controller {
         });
     }
 
-    /// A release without a drag is a click. In compact mode, a click on the pill expands it.
+    /// A release on the target that was pressed is a click.
     pub fn pointer_up(&mut self, scene: &Scene) -> Option<Action> {
         let press = self.press.take()?;
         let (x, y) = self.cursor;
@@ -89,23 +94,13 @@ impl Controller {
         if hit != press.hit {
             return None;
         }
-        match (hit, self.mode) {
-            (Some(Hit::Settings), _) => Some(Action::ShowSettingsMenu),
-            (Some(Hit::Minimize), _) => self.set_mode(WindowMode::Compact),
-            (Some(Hit::Setup(id)), _) => Some(Action::Setup(id)),
-            (Some(Hit::Expand), _) | (None, WindowMode::Compact) => self.set_mode(WindowMode::Expanded),
-            (None, WindowMode::Expanded) => None,
-        }
+        Some(Action::Click(hit))
     }
 
-    pub fn set_mode(&mut self, mode: WindowMode) -> Option<Action> {
-        if mode == self.mode {
-            return None;
-        }
-        self.mode = mode;
-        // The hit regions are different in the new layout.
+    /// The layout changed under the pointer (mode switch, new window content).
+    pub fn reset(&mut self) {
         self.hover = None;
-        Some(Action::SetMode(mode))
+        self.press = None;
     }
 
     /// The OS drag loop swallowed the release, so the press state is cleared.
@@ -114,13 +109,36 @@ impl Controller {
     }
 }
 
+/// What a click on the widget asks the shell to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetCommand {
+    SetMode(WindowMode),
+    ShowMenu,
+    Refresh,
+    /// Run the setup action offered on this provider's row (Connect, Sign in, …).
+    Setup(ProviderId),
+}
+
+pub fn widget_click(mode: WindowMode, hit: Option<Hit>) -> Option<WidgetCommand> {
+    match (hit, mode) {
+        (Some(Hit::Settings), _) => Some(WidgetCommand::ShowMenu),
+        (Some(Hit::Refresh), _) => Some(WidgetCommand::Refresh),
+        (Some(Hit::Minimize), WindowMode::Expanded) => Some(WidgetCommand::SetMode(WindowMode::Compact)),
+        (Some(Hit::Setup(id)), _) => Some(WidgetCommand::Setup(id)),
+        (Some(Hit::Expand) | None, WindowMode::Compact) => Some(WidgetCommand::SetMode(WindowMode::Expanded)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::config::Settings;
     use crate::core::state::Snapshot;
-    use crate::ui::scene::{ApproxMeasure, build};
+    use crate::ui::scene::{ApproxMeasure, shadow_margin};
+    use crate::ui::theme::{DARK, EXPANDED_WIDTH};
     use crate::ui::view::ViewModel;
+    use crate::ui::widget::{self, WidgetState};
 
     fn scenes() -> (Scene, Scene) {
         let s = Settings::default();
@@ -131,9 +149,14 @@ mod tests {
             0,
         );
         (
-            build(WindowMode::Expanded, &vm, None, &ApproxMeasure),
-            build(WindowMode::Compact, &vm, None, &ApproxMeasure),
+            widget::build(&vm, &WidgetState::new(WindowMode::Expanded), &DARK, &ApproxMeasure),
+            widget::build(&vm, &WidgetState::new(WindowMode::Compact), &DARK, &ApproxMeasure),
         )
+    }
+
+    fn minimize_xy() -> (f32, f32) {
+        let mg = shadow_margin();
+        (mg + EXPANDED_WIDTH - 22.0, mg + 24.0)
     }
 
     fn click(c: &mut Controller, scene: &Scene, x: f32, y: f32) -> Option<Action> {
@@ -145,30 +168,49 @@ mod tests {
     #[test]
     fn minimize_then_expand_round_trip() {
         let (exp, comp) = scenes();
-        let mut c = Controller::new(WindowMode::Expanded);
+        let mut c = Controller::new(true);
+        let (x, y) = minimize_xy();
+        let a = click(&mut c, &exp, x, y);
+        assert_eq!(a, Some(Action::Click(Some(Hit::Minimize))));
         assert_eq!(
-            click(&mut c, &exp, exp.width - 21.0, 18.0),
-            Some(Action::SetMode(WindowMode::Compact))
+            widget_click(WindowMode::Expanded, Some(Hit::Minimize)),
+            Some(WidgetCommand::SetMode(WindowMode::Compact))
         );
-        assert_eq!(c.mode, WindowMode::Compact);
+        c.reset();
         // Clicking anywhere on the pill expands it ("click to expand").
+        let pad = shadow_margin().max(4.0);
+        let Some(Action::Click(hit)) = click(&mut c, &comp, pad + 14.0, pad + 17.0) else {
+            panic!("pill click");
+        };
         assert_eq!(
-            click(&mut c, &comp, 20.0, 16.0),
-            Some(Action::SetMode(WindowMode::Expanded))
+            widget_click(WindowMode::Compact, hit),
+            Some(WidgetCommand::SetMode(WindowMode::Expanded))
         );
-        assert_eq!(c.mode, WindowMode::Expanded);
     }
 
     #[test]
     fn buttons() {
         let (exp, _) = scenes();
-        let mut c = Controller::new(WindowMode::Expanded);
+        let mut c = Controller::new(true);
+        let (x, y) = minimize_xy();
         assert_eq!(
-            click(&mut c, &exp, exp.width - 47.0, 18.0),
-            Some(Action::ShowSettingsMenu)
+            click(&mut c, &exp, x - 36.0, y),
+            Some(Action::Click(Some(Hit::Settings)))
         );
         assert_eq!(
-            click(&mut c, &exp, 120.0, 50.0),
+            widget_click(WindowMode::Expanded, Some(Hit::Settings)),
+            Some(WidgetCommand::ShowMenu)
+        );
+        assert_eq!(
+            click(&mut c, &exp, x - 72.0, y),
+            Some(Action::Click(Some(Hit::Refresh)))
+        );
+        assert_eq!(
+            widget_click(WindowMode::Expanded, Some(Hit::Refresh)),
+            Some(WidgetCommand::Refresh)
+        );
+        assert_eq!(
+            widget_click(WindowMode::Expanded, None),
             None,
             "body click in expanded mode does nothing"
         );
@@ -177,45 +219,44 @@ mod tests {
     #[test]
     fn drag_is_not_a_click() {
         let (_, comp) = scenes();
-        let mut c = Controller::new(WindowMode::Compact);
+        let mut c = Controller::new(true);
         c.pointer_moved(40.0, 20.0, &comp);
         c.pointer_down(&comp);
         assert_eq!(c.pointer_moved(41.0, 21.0, &comp), None, "jitter below threshold");
         assert_eq!(c.pointer_moved(60.0, 20.0, &comp), Some(Action::StartDrag));
         assert_eq!(c.pointer_up(&comp), None, "release after drag is not a click");
-        assert_eq!(c.mode, WindowMode::Compact, "dragging the pill keeps it compact");
+    }
+
+    #[test]
+    fn non_draggable_windows_never_drag() {
+        let (exp, _) = scenes();
+        let mut c = Controller::new(false);
+        let (x, y) = minimize_xy();
+        c.pointer_moved(x, y, &exp);
+        c.pointer_down(&exp);
+        assert_ne!(c.pointer_moved(x - 30.0, y, &exp), Some(Action::StartDrag));
     }
 
     #[test]
     fn press_and_release_on_different_targets_is_ignored() {
         let (exp, _) = scenes();
-        let mut c = Controller::new(WindowMode::Expanded);
-        c.pointer_moved(exp.width - 21.0, 18.0, &exp);
+        let mut c = Controller::new(true);
+        let (x, y) = minimize_xy();
+        c.pointer_moved(x, y, &exp);
         c.pointer_down(&exp);
-        c.cursor = (exp.width - 47.0, 18.0); // moved within threshold onto another button
+        c.cursor = (x - 36.0, y); // moved within threshold onto another button
         assert_eq!(c.pointer_up(&exp), None);
     }
 
     #[test]
     fn hover_tracking() {
         let (exp, _) = scenes();
-        let mut c = Controller::new(WindowMode::Expanded);
-        assert_eq!(c.pointer_moved(exp.width - 21.0, 18.0, &exp), Some(Action::Redraw));
+        let mut c = Controller::new(true);
+        let (x, y) = minimize_xy();
+        assert_eq!(c.pointer_moved(x, y, &exp), Some(Action::Redraw));
         assert_eq!(c.hover, Some(Hit::Minimize));
-        assert_eq!(c.pointer_moved(exp.width - 22.0, 18.0, &exp), None);
+        assert_eq!(c.pointer_moved(x - 1.0, y, &exp), None);
         assert_eq!(c.pointer_left(), Some(Action::Redraw));
         assert_eq!(c.hover, None);
-    }
-
-    #[test]
-    fn mode_change_preserves_nothing_but_mode() {
-        let mut c = Controller::new(WindowMode::Expanded);
-        c.hover = Some(Hit::Minimize);
-        assert_eq!(
-            c.set_mode(WindowMode::Compact),
-            Some(Action::SetMode(WindowMode::Compact))
-        );
-        assert_eq!(c.hover, None);
-        assert_eq!(c.set_mode(WindowMode::Compact), None, "no-op when unchanged");
     }
 }

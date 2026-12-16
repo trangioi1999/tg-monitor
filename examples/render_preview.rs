@@ -1,4 +1,4 @@
-//! Renders both widget modes to PNG with the shared renderer. It needs no window
+//! Renders every screen of the mockup to PNG with the shared renderer. It needs no window
 //! and runs on any OS, which makes it useful for visual review in CI.
 //!
 //! The data below is a hard-coded DEMO FIXTURE for the screenshot only. It is
@@ -8,9 +8,14 @@
 
 use std::time::{Duration, SystemTime};
 
-use ai_monitor::core::config::{Settings, WindowMode};
-use ai_monitor::core::state::*;
-use ai_monitor::ui::{renderer::Renderer, scene, text::TextEngine, view::ViewModel};
+use tg_monitor::core::config::{Settings, WindowMode};
+use tg_monitor::core::state::*;
+use tg_monitor::ui::menu::{self, MenuView};
+use tg_monitor::ui::scene::{Hit, Scene, SettingsTab};
+use tg_monitor::ui::settings::{self, SettingsView};
+use tg_monitor::ui::theme::{DARK, LIGHT, Palette};
+use tg_monitor::ui::widget::{self, CardSide, WidgetState};
+use tg_monitor::ui::{renderer::Renderer, text::TextEngine, view::ViewModel};
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
 fn demo_snapshot(now: SystemTime) -> Snapshot {
@@ -81,21 +86,61 @@ fn demo_snapshot(now: SystemTime) -> Snapshot {
             memory_bytes: 22 * 1024 * 1024,
             cpu_percent: 0.4,
         },
+        machine: MachineMetrics {
+            cpu_percent: Some(23.0),
+            memory_used: (11.2 * 1_073_741_824.0) as u64,
+            memory_total: 16 * 1024 * 1024 * 1024,
+        },
         taken_at: now,
         scan_duration: Duration::ZERO,
     }
 }
 
-fn backdrop(w: u32, h: u32) -> Pixmap {
+fn backdrop(w: u32, h: u32, light: bool) -> Pixmap {
     let mut pm = Pixmap::new(w, h).unwrap();
     for (i, px) in pm.pixels_mut().iter_mut().enumerate() {
         let (x, y) = ((i as u32 % w) as f32 / w as f32, (i as u32 / w) as f32 / h as f32);
-        let r = (70.0 + 120.0 * x) as u8;
-        let g = (110.0 + 60.0 * y) as u8;
-        let b = (200.0 + 50.0 * (1.0 - x)) as u8;
-        *px = tiny_skia::ColorU8::from_rgba(r, g, b, 255).premultiply();
+        let (r, g, b) = if light {
+            (200.0 + 40.0 * x, 215.0 + 25.0 * y, 240.0 + 10.0 * (1.0 - x))
+        } else {
+            (30.0 + 50.0 * x, 40.0 + 40.0 * y, 80.0 + 60.0 * (1.0 - x))
+        };
+        *px = tiny_skia::ColorU8::from_rgba(r as u8, g as u8, b as u8, 255).premultiply();
     }
     pm
+}
+
+struct Shot {
+    name: &'static str,
+    light: bool,
+    layers: Vec<(Pixmap, f32, f32)>,
+}
+
+/// Puts the layers (each at its logical offset) on a backdrop with padding.
+fn compose(shot: &Shot, scale: f32) -> Pixmap {
+    let pad = 28.0 * scale;
+    let w = shot
+        .layers
+        .iter()
+        .map(|(p, x, _)| x * scale + p.width() as f32)
+        .fold(0.0f32, f32::max);
+    let h = shot
+        .layers
+        .iter()
+        .map(|(p, _, y)| y * scale + p.height() as f32)
+        .fold(0.0f32, f32::max);
+    let mut canvas = backdrop((w + 2.0 * pad) as u32, (h + 2.0 * pad) as u32, shot.light);
+    for (p, x, y) in &shot.layers {
+        canvas.draw_pixmap(
+            (pad + x * scale) as i32,
+            (pad + y * scale) as i32,
+            p.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+    }
+    canvas
 }
 
 fn main() {
@@ -103,64 +148,132 @@ fn main() {
     let out = std::path::PathBuf::from(args.next().unwrap_or_else(|| ".".into()));
     let scale: f32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(2.0);
     std::fs::create_dir_all(&out).unwrap();
-    let (reg, semi) = ai_monitor::platform::system::font_specs();
-    let mut text = TextEngine::load(&reg, &semi);
+    let mut text = TextEngine::load(&tg_monitor::platform::system::font_specs());
     let now = SystemTime::now();
     let settings = Settings::default();
-    let vm = ViewModel::build(&demo_snapshot(now), &settings, now, 0);
+    let snap = demo_snapshot(now);
+    let vm = ViewModel::build(&snap, &settings, now, 0);
     let mut renderer = Renderer::new();
-    let s_exp = scene::build(WindowMode::Expanded, &vm, Some(scene::Hit::Settings), &text);
-    let exp = renderer.render(&s_exp, scale, &mut text).clone();
-    let s_comp = scene::build(WindowMode::Compact, &vm, None, &text);
-    let comp = renderer.render(&s_comp, scale, &mut text).clone();
+    let mut render = |scene: &Scene, text: &mut TextEngine| renderer.render(scene, scale, text).clone();
+    let state = |mode, hover, card| WidgetState {
+        hover,
+        card,
+        ..WidgetState::new(mode)
+    };
+    let widget_with =
+        |pal: &Palette, st: &WidgetState, vm: &ViewModel, text: &TextEngine| widget::build(vm, st, pal, text);
 
-    // Second panel: first run, before Claude and Kiro are connected.
+    let mut shots = Vec::new();
+
+    // Main and Light: the expanded panel.
+    let s = widget_with(&DARK, &state(WindowMode::Expanded, None, None), &vm, &text);
+    shots.push(Shot {
+        name: "main",
+        light: false,
+        layers: vec![(render(&s, &mut text), 0.0, 0.0)],
+    });
+    let s = widget_with(&LIGHT, &state(WindowMode::Expanded, None, None), &vm, &text);
+    shots.push(Shot {
+        name: "light",
+        light: true,
+        layers: vec![(render(&s, &mut text), 0.0, 0.0)],
+    });
+
+    // Compact: the pill alone and with its hover card.
+    let pill = widget_with(&DARK, &state(WindowMode::Compact, None, None), &vm, &text);
+    let card = widget_with(
+        &DARK,
+        &state(WindowMode::Compact, Some(Hit::Expand), Some(CardSide::Below)),
+        &vm,
+        &text,
+    );
+    let (dx, _) = widget::card_geometry(&vm, CardSide::Below, &text);
+    shots.push(Shot {
+        name: "compact",
+        light: false,
+        layers: vec![
+            (render(&pill, &mut text), dx, 0.0),
+            (render(&card, &mut text), card.width + 24.0, 0.0),
+        ],
+    });
+
+    // First run: before Claude and Kiro are connected.
     let mut first_run = demo_snapshot(now);
     first_run.providers[0].usage = UsageState::Unavailable("Not connected. Click Connect.".into());
     first_run.providers[0].setup = Some(SetupAction::ConnectClaude);
     first_run.providers[1].usage = UsageState::Unavailable("Not signed in to Kiro CLI.".into());
     first_run.providers[1].setup = Some(SetupAction::SignInKiro);
-    first_run.providers[3].installed = false;
+    for p in &mut first_run.providers {
+        p.activity.active_sessions = 0;
+    }
     let vm2 = ViewModel::build(&first_run, &settings, now, 0);
-    let s_setup = scene::build(
-        WindowMode::Expanded,
+    let s = widget_with(
+        &DARK,
+        &state(WindowMode::Expanded, Some(Hit::Setup(ProviderId::Claude)), None),
         &vm2,
-        Some(scene::Hit::Setup(ProviderId::Claude)),
         &text,
     );
-    let setup = renderer.render(&s_setup, scale, &mut text).clone();
+    shots.push(Shot {
+        name: "first-run",
+        light: false,
+        layers: vec![(render(&s, &mut text), 0.0, 0.0)],
+    });
 
-    let pad = (40.0 * scale) as i32;
-    let w = exp.width() + setup.width() + comp.width() + 4 * pad as u32;
-    let h = exp.height().max(setup.height()) + 2 * pad as u32;
-    let mut canvas = backdrop(w, h);
-    canvas.draw_pixmap(
-        pad,
-        pad,
-        exp.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        None,
+    // Gear menu: open under the gear button, over the panel.
+    let panel = widget_with(
+        &DARK,
+        &state(WindowMode::Expanded, Some(Hit::Settings), None),
+        &vm,
+        &text,
     );
-    canvas.draw_pixmap(
-        2 * pad + exp.width() as i32,
-        pad,
-        setup.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        None,
+    let menu_scene = menu::build(
+        &MenuView {
+            size_index: 1,
+            topmost: true,
+        },
+        &DARK,
+        &text,
+        Some(Hit::OpenSettings),
     );
-    canvas.draw_pixmap(
-        3 * pad + (exp.width() + setup.width()) as i32,
-        pad,
-        comp.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        None,
+    let gear = panel.hit_rect(Hit::Settings).unwrap();
+    // Both scenes carry the same shadow margin, so their right edges line up.
+    let mx = panel.width - menu_scene.width;
+    let my = gear.bottom() + 6.0 - tg_monitor::ui::scene::shadow_margin();
+    shots.push(Shot {
+        name: "gear-menu",
+        light: false,
+        layers: vec![
+            (render(&panel, &mut text), 0.0, 0.0),
+            (render(&menu_scene, &mut text), mx, my),
+        ],
+    });
+
+    // Settings: both tabs.
+    let mut kiro_found = snap.clone();
+    kiro_found.providers[3].installed = false;
+    let agents = settings::agent_infos(
+        &kiro_found,
+        &settings,
+        true,
+        Some("~\\.local\\bin\\kiro-cli.exe".into()),
     );
-    canvas.save_png(out.join("preview.png")).unwrap();
-    exp.save_png(out.join("expanded.png")).unwrap();
-    comp.save_png(out.join("compact.png")).unwrap();
-    setup.save_png(out.join("setup.png")).unwrap();
-    println!("wrote {}", out.display());
+    for (name, tab) in [
+        ("settings-general", SettingsTab::General),
+        ("settings-agents", SettingsTab::Agents),
+    ] {
+        let v = SettingsView::new(tab, &settings, &snap, agents.clone());
+        let s = settings::build(&v, &DARK, &text, None);
+        shots.push(Shot {
+            name,
+            light: false,
+            layers: vec![(render(&s, &mut text), 0.0, 0.0)],
+        });
+    }
+
+    for shot in &shots {
+        compose(shot, scale)
+            .save_png(out.join(format!("{}.png", shot.name)))
+            .unwrap();
+    }
+    println!("wrote {} screens to {}", shots.len(), out.display());
 }

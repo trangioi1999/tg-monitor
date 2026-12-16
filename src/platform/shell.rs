@@ -1,35 +1,44 @@
-//! The desktop shell shared by Windows and macOS: the winit event loop, the single
-//! widget window (both modes), tray/menu bar, hotkey, persistence, and `--bench`.
+//! The desktop shell shared by Windows and macOS: the winit event loop, the widget
+//! window (expanded panel or pill with its hover card), the gear menu and Settings
+//! windows, tray/menu bar, hotkeys, persistence, and `--bench`.
 //!
 //! Nothing here animates. The UI thread sleeps in the OS event loop until input,
-//! a snapshot from the monitor worker, or a pending settings save wakes it.
+//! a snapshot from the monitor worker, or a timer it set itself (settings save,
+//! hover card delay, refresh feedback) wakes it.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use tray_icon::menu::{CheckMenuItem, Menu, MenuId};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::monitor::MonitorHandle;
+use winit::window::{Theme, Window, WindowAttributes, WindowId, WindowLevel};
 
 use super::tray::{AppMenu, Hotkey, MenuCommand};
 use super::{system, window};
-use crate::app::{Action, Controller};
-use crate::core::config::{SavedPosition, Settings, WindowMode};
+use crate::app::{Action, Controller, WidgetCommand, widget_click};
+use crate::core::config::{SIZES, SavedPosition, Settings, WindowMode, size_index};
 use crate::core::scheduler::{SnapshotSink, Worker, WorkerCommand, initial_statuses};
-use crate::core::state::{SharedSnapshot, Snapshot, UsageState};
+use crate::core::state::{ProviderId, SetupAction, SharedSnapshot, Snapshot, UsageState};
 use crate::storage::settings::SettingsStore;
+use crate::ui::menu::{self, MenuView};
 use crate::ui::renderer::{Renderer, pixel_size};
-use crate::ui::scene::{self, Scene};
+use crate::ui::scene::{Hit, Scene, SettingsTab, shadow_margin};
+use crate::ui::settings::{self as settings_ui, AgentInfo, SettingsView};
 use crate::ui::text::TextEngine;
+use crate::ui::theme::Palette;
 use crate::ui::view::ViewModel;
+use crate::ui::widget::{self, CardSide, WidgetState};
 
 pub enum UserEvent {
     Snapshot(SharedSnapshot),
-    Menu(tray_icon::menu::MenuId),
+    Menu(MenuId),
     Tray(tray_icon::TrayIconEvent),
     Hotkey(global_hotkey::GlobalHotKeyEvent),
 }
@@ -43,10 +52,48 @@ impl SnapshotSink for ProxySink {
 }
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
-/// Kiro CLI installation guide, opened by the row's Get CLI button.
+/// Kiro CLI installation guide, opened by the Get CLI buttons.
 const KIRO_CLI_DOCS: &str = "https://kiro.dev/docs/cli/";
 const BENCH_WARMUP: Duration = Duration::from_secs(6);
 const SCREEN_MARGIN: f64 = 24.0;
+/// Hovering the pill this long opens its card.
+const CARD_DELAY: Duration = Duration::from_millis(350);
+/// The refresh button stays dimmed at least this long, so the click is visibly taken.
+const REFRESH_MIN: Duration = Duration::from_millis(600);
+/// ... and at most this long, if no provider reports back.
+const REFRESH_MAX: Duration = Duration::from_secs(10);
+/// A gear click this soon after the menu closed (by losing focus to that click)
+/// only closes it.
+const MENU_REOPEN_GUARD: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Widget,
+    Menu,
+    Settings,
+}
+
+/// One of the app's windows with its presenter and pointer state.
+struct Surface {
+    window: Window,
+    presenter: window::Presenter,
+    controller: Controller,
+    scene: Option<Scene>,
+}
+
+/// An entry of a native dropdown (Settings selects).
+#[derive(Debug, Clone, Copy)]
+enum Choice {
+    Pill(ProviderId),
+    Scan(u64),
+    Usage(u64),
+}
+
+struct Refreshing {
+    started: Instant,
+    wall: SystemTime,
+    answered: bool,
+}
 
 struct Bench {
     started: Instant,
@@ -60,15 +107,27 @@ struct Shell {
     store: SettingsStore,
     settings: Settings,
     worker: Option<Worker>,
-    window: Option<Window>,
-    presenter: window::Presenter,
-    controller: Controller,
+    widget: Option<Surface>,
+    menu_win: Option<Surface>,
+    settings_win: Option<Surface>,
+    tab: SettingsTab,
+    agents: Vec<AgentInfo>,
+    wstate: WidgetState,
+    card_due: Option<Instant>,
+    /// How far the window was moved (physical px) so the pill stays put while its
+    /// card is open. Undone when the card closes.
+    card_offset: (i32, i32),
+    menu_closed_at: Option<Instant>,
+    choice_menu: Option<Menu>,
+    choices: Vec<(MenuId, Choice)>,
+    refreshing: Option<Refreshing>,
+    system_dark: Option<bool>,
+    modifiers: ModifiersState,
     text: TextEngine,
     renderer: Renderer,
     snapshot: SharedSnapshot,
     vm: Option<ViewModel>,
-    scene: Option<Scene>,
-    menu: Option<AppMenu>,
+    tray_menu: Option<AppMenu>,
     tray: Option<tray_icon::TrayIcon>,
     hotkey: Option<Hotkey>,
     visible: bool,
@@ -97,13 +156,15 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
 
     let store = SettingsStore::new(&data_dir);
     let mut settings = store.load();
+    // The older AI Monitor build registered itself under another name.
+    system::migrate_legacy_autostart();
     settings.launch_at_login = system::is_launch_at_login();
 
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        // Menu bar agent: no Dock icon, no app menu, never steals activation.
+        // Menu bar agent: no Dock icon, no app menu.
         builder
             .with_activation_policy(ActivationPolicy::Accessory)
             .with_default_menu(false);
@@ -124,23 +185,32 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
     });
 
     let worker = Worker::spawn(settings.clone(), data_dir.clone(), ProxySink(proxy));
-    let (reg, semi) = system::font_specs();
     let now = Instant::now();
     let mut shell = Shell {
         store,
-        controller: Controller::new(settings.mode),
+        wstate: WidgetState::new(settings.mode),
         snapshot: Arc::new(Snapshot::empty(initial_statuses(&settings))),
         visible: settings.visible || bench_secs.is_some(),
         settings,
         data_dir,
         worker: Some(worker),
-        window: None,
-        presenter: window::Presenter::new(),
-        text: TextEngine::load(&reg, &semi),
+        widget: None,
+        menu_win: None,
+        settings_win: None,
+        tab: SettingsTab::General,
+        agents: Vec::new(),
+        card_due: None,
+        card_offset: (0, 0),
+        menu_closed_at: None,
+        choice_menu: None,
+        choices: Vec::new(),
+        refreshing: None,
+        system_dark: None,
+        modifiers: ModifiersState::default(),
+        text: TextEngine::load(&system::font_specs()),
         renderer: Renderer::new(),
         vm: None,
-        scene: None,
-        menu: None,
+        tray_menu: None,
         tray: None,
         hotkey: None,
         save_at: None,
@@ -171,7 +241,7 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
 }
 
 fn init_logging(data_dir: &Path) {
-    let Ok(file) = File::create(data_dir.join("ai-monitor.log")) else {
+    let Ok(file) = File::create(data_dir.join("tg-monitor.log")) else {
         return;
     };
     let _ = tracing_subscriber::fmt()
@@ -182,9 +252,103 @@ fn init_logging(data_dir: &Path) {
         .try_init();
 }
 
+fn level(on_top: bool) -> WindowLevel {
+    if on_top {
+        WindowLevel::AlwaysOnTop
+    } else {
+        WindowLevel::Normal
+    }
+}
+
+/// Moves `pos` so a window of `size` lies on the monitor, if it can.
+fn clamp_to(monitor: Option<&MonitorHandle>, pos: PhysicalPosition<i32>, size: (u32, u32)) -> PhysicalPosition<i32> {
+    let Some(m) = monitor else { return pos };
+    let (mp, ms) = (m.position(), m.size());
+    let max_x = mp.x + ms.width as i32 - size.0 as i32;
+    let max_y = mp.y + ms.height as i32 - size.1 as i32;
+    PhysicalPosition::new(pos.x.clamp(mp.x, max_x.max(mp.x)), pos.y.clamp(mp.y, max_y.max(mp.y)))
+}
+
+/// Renders `scene` into the surface's window, sized to the scene, with its
+/// top-left at `pos`.
+fn paint(
+    s: &mut Surface,
+    scene: Scene,
+    scale: f32,
+    pos: PhysicalPosition<i32>,
+    renderer: &mut Renderer,
+    text: &mut TextEngine,
+) {
+    let (w, h) = pixel_size(&scene, scale);
+    if !window::RESIZE_BY_PRESENT && s.window.inner_size() != PhysicalSize::new(w, h) {
+        let _ = s.window.request_inner_size(PhysicalSize::new(w, h));
+    }
+    let pm = renderer.render(&scene, scale, text);
+    s.presenter.present(&s.window, pm, Some(pos));
+    s.scene = Some(scene);
+}
+
 impl Shell {
-    fn scale(&self) -> f32 {
-        self.window.as_ref().map(|w| w.scale_factor() as f32).unwrap_or(1.0) * self.settings.ui_scale
+    fn pal(&self) -> &'static Palette {
+        Palette::for_pref(self.settings.theme, self.system_dark)
+    }
+
+    fn surface(&self, kind: Kind) -> Option<&Surface> {
+        match kind {
+            Kind::Widget => self.widget.as_ref(),
+            Kind::Menu => self.menu_win.as_ref(),
+            Kind::Settings => self.settings_win.as_ref(),
+        }
+    }
+
+    fn surface_mut(&mut self, kind: Kind) -> Option<&mut Surface> {
+        match kind {
+            Kind::Widget => self.widget.as_mut(),
+            Kind::Menu => self.menu_win.as_mut(),
+            Kind::Settings => self.settings_win.as_mut(),
+        }
+    }
+
+    fn kind_of(&self, id: WindowId) -> Option<Kind> {
+        [Kind::Widget, Kind::Menu, Kind::Settings]
+            .into_iter()
+            .find(|&k| self.surface(k).is_some_and(|s| s.window.id() == id))
+    }
+
+    /// Device scale of the window (or of the widget, before the window exists).
+    /// The widget and its menu also follow the Size setting.
+    fn scale(&self, kind: Kind) -> f32 {
+        let device = self
+            .surface(kind)
+            .or(self.widget.as_ref())
+            .map(|s| s.window.scale_factor() as f32)
+            .unwrap_or(1.0);
+        match kind {
+            Kind::Settings => device,
+            _ => device * self.settings.ui_scale,
+        }
+    }
+
+    fn menu_view(&self) -> MenuView {
+        MenuView {
+            size_index: size_index(self.settings.ui_scale),
+            topmost: self.settings.always_on_top,
+        }
+    }
+
+    fn build_scene(&self, kind: Kind, hover: Option<Hit>) -> Option<Scene> {
+        let pal = self.pal();
+        Some(match kind {
+            Kind::Widget => {
+                let st = WidgetState { hover, ..self.wstate };
+                widget::build(self.vm.as_ref()?, &st, pal, &self.text)
+            }
+            Kind::Menu => menu::build(&self.menu_view(), pal, &self.text, hover),
+            Kind::Settings => {
+                let v = SettingsView::new(self.tab, &self.settings, &self.snapshot, self.agents.clone());
+                settings_ui::build(&v, pal, &self.text, hover)
+            }
+        })
     }
 
     fn schedule_save(&mut self) {
@@ -201,57 +365,134 @@ impl Shell {
         }
     }
 
+    fn claude_connected(&self) -> bool {
+        use crate::providers::claude::connect;
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tg-monitor"));
+        connect::settings_path().is_some_and(|p| connect::is_connected_to(&p, &exe))
+    }
+
     fn sync_menu(&self) {
-        if let Some(m) = &self.menu {
-            let connected = crate::providers::claude::connect::settings_path()
-                .is_some_and(|p| crate::providers::claude::connect::is_connected(&p));
-            m.sync(&self.settings, self.visible, connected);
+        if let Some(m) = &self.tray_menu {
+            m.sync(&self.settings, self.visible, self.claude_connected());
         }
     }
 
-    /// Rebuilds the view model and redraws only if something visible changed.
+    /// Rebuilds the Agents tab rows (only needed while Settings is open).
+    fn refresh_agents(&mut self) {
+        if self.settings_win.is_none() {
+            return;
+        }
+        let kiro = crate::providers::cli::locate("kiro-cli", self.settings.kiro.cli_path.as_deref())
+            .map(|p| settings_ui::short_path(&p, super::home_dir().as_deref()));
+        let agents = settings_ui::agent_infos(&self.snapshot, &self.settings, self.claude_connected(), kiro);
+        if agents != self.agents {
+            self.agents = agents;
+            self.redraw(Kind::Settings);
+        }
+    }
+
+    /// Rebuilds the view model and redraws the widget only if something visible changed.
     fn refresh_view(&mut self, force: bool) {
         let vm = ViewModel::build(&self.snapshot, &self.settings, SystemTime::now(), self.utc_offset);
         if !force && self.vm.as_ref() == Some(&vm) {
             return;
         }
-        self.vm = Some(vm);
-        self.redraw();
-    }
-
-    fn redraw(&mut self) {
-        let (Some(window), Some(vm)) = (self.window.as_ref(), self.vm.as_ref()) else {
-            return;
-        };
-        let scene = scene::build(self.controller.mode, vm, self.controller.hover, &self.text);
-        if !self.visible {
-            // Keep hit regions current, but skip rasterizing for a hidden window.
-            self.scene = Some(scene);
-            return;
-        }
-        let scale = self.scale();
-        let (w, h) = pixel_size(&scene, scale);
-        if window.inner_size() != PhysicalSize::new(w, h) {
-            let _ = window.request_inner_size(PhysicalSize::new(w, h));
-        }
-        let pixmap = self.renderer.render(&scene, scale, &mut self.text);
-        self.presenter.present(window, pixmap);
-        self.presents += 1;
         if vm.tooltip != self.tooltip {
             self.tooltip = vm.tooltip.clone();
-            self.presenter.set_tooltip(window, &self.tooltip);
             if let Some(t) = &self.tray {
                 let _ = t.set_tooltip(Some(&self.tooltip));
             }
         }
-        self.scene = Some(scene);
+        self.vm = Some(vm);
+        self.redraw_widget(false);
+    }
+
+    fn redraw(&mut self, kind: Kind) {
+        match kind {
+            Kind::Widget => self.redraw_widget(false),
+            Kind::Menu | Kind::Settings => {
+                let Some(s) = self.surface(kind) else { return };
+                let pos = s.window.outer_position().unwrap_or_default();
+                let hover = s.controller.hover;
+                let Some(scene) = self.build_scene(kind, hover) else {
+                    return;
+                };
+                let scale = self.scale(kind);
+                let s = match kind {
+                    Kind::Menu => self.menu_win.as_mut(),
+                    _ => self.settings_win.as_mut(),
+                };
+                if let Some(s) = s {
+                    paint(s, scene, scale, pos, &mut self.renderer, &mut self.text);
+                }
+            }
+        }
+    }
+
+    fn redraw_all(&mut self) {
+        self.redraw_widget(false);
+        self.redraw(Kind::Menu);
+        self.redraw(Kind::Settings);
+    }
+
+    /// Redraws the widget. The window keeps its place: it moves only to keep the
+    /// pill still while the hover card opens above or around it, or (with `clamp`)
+    /// to stay on screen after a mode or size change.
+    fn redraw_widget(&mut self, clamp: bool) {
+        let Some(s) = self.widget.as_ref() else { return };
+        let hover = s.controller.hover;
+        let Some(scene) = self.build_scene(Kind::Widget, hover) else {
+            return;
+        };
+        if !self.visible {
+            // Keep hit regions current, but skip rasterizing for a hidden window.
+            if let Some(s) = self.widget.as_mut() {
+                s.scene = Some(scene);
+            }
+            return;
+        }
+        let scale = self.scale(Kind::Widget);
+        let window = &s.window;
+        let mut pos = window.outer_position().unwrap_or_default();
+        let monitor = window.current_monitor();
+        let size = pixel_size(&scene, scale);
+
+        // Where the pill sits inside the window, relative to its place without a card.
+        let mut offset = match (self.wstate.mode, self.wstate.card, self.vm.as_ref()) {
+            (WindowMode::Compact, Some(side), Some(vm)) => {
+                let (dx, dy) = widget::card_geometry(vm, side, &self.text);
+                ((dx * scale).round() as i32, (dy * scale).round() as i32)
+            }
+            _ => (0, 0),
+        };
+        pos.x -= offset.0 - self.card_offset.0;
+        pos.y -= offset.1 - self.card_offset.1;
+        if self.wstate.card.is_some() {
+            // An open card must not run off the screen sideways: shift the whole
+            // window, and remember it so closing the card puts the pill back.
+            let clamped = clamp_to(monitor.as_ref(), pos, size);
+            offset.0 += pos.x - clamped.x;
+            pos.x = clamped.x;
+        } else if clamp {
+            pos = clamp_to(monitor.as_ref(), pos, size);
+        }
+        self.card_offset = offset;
+
+        if let Some(s) = self.widget.as_mut() {
+            paint(s, scene, scale, pos, &mut self.renderer, &mut self.text);
+            self.presents += 1;
+        }
     }
 
     fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
         self.settings.visible = visible;
-        if let Some(w) = &self.window {
-            w.set_visible(visible);
+        if !visible {
+            self.close_menu();
+            self.close_card();
+        }
+        if let Some(s) = &self.widget {
+            s.window.set_visible(visible);
         }
         if visible {
             self.refresh_view(true);
@@ -261,139 +502,449 @@ impl Shell {
     }
 
     fn set_mode(&mut self, mode: WindowMode) {
+        if mode == self.wstate.mode {
+            return;
+        }
+        // Close the card first so the pill returns to its own place.
+        self.close_card();
+        self.wstate.mode = mode;
         self.settings.mode = mode;
-        self.refresh_view(true);
-        self.keep_on_screen();
+        if let Some(s) = self.widget.as_mut() {
+            s.controller.reset();
+        }
+        self.redraw_widget(true);
         self.sync_menu();
         self.schedule_save();
     }
 
-    /// Moves the window back onto its monitor if a mode or size change pushed it off.
-    fn keep_on_screen(&self) {
-        let Some(window) = &self.window else { return };
-        let (Some(mon), Ok(pos)) = (window.current_monitor(), window.outer_position()) else {
+    fn set_size(&mut self, scale: f32) {
+        self.settings.ui_scale = scale;
+        self.redraw_widget(true);
+        self.redraw(Kind::Menu);
+        self.settings_changed(false);
+    }
+
+    fn set_topmost(&mut self, on: bool) {
+        self.settings.always_on_top = on;
+        for k in [Kind::Widget, Kind::Menu, Kind::Settings] {
+            if let Some(s) = self.surface(k) {
+                s.window.set_window_level(level(on || k == Kind::Menu));
+            }
+        }
+        self.settings_changed(false);
+    }
+
+    fn set_click_through(&mut self, on: bool) {
+        self.settings.click_through = on;
+        self.close_card();
+        if let Some(s) = self.widget.as_mut() {
+            let _ = s.window.set_cursor_hittest(!on);
+            s.controller.pointer_left();
+        }
+        self.settings_changed(false);
+    }
+
+    fn toggle_launch_at_login(&mut self) {
+        let want = !system::is_launch_at_login();
+        match system::set_launch_at_login(want) {
+            Ok(()) => self.settings.launch_at_login = want,
+            Err(e) => tracing::warn!("cannot change launch at login: {e}"),
+        }
+        self.settings_changed(false);
+    }
+
+    /// After any settings change: save, tell the worker if it cares, and redraw.
+    fn settings_changed(&mut self, worker: bool) {
+        if worker && let Some(w) = &self.worker {
+            w.send(WorkerCommand::UpdateSettings(Box::new(self.settings.clone())));
+        }
+        self.refresh_view(true);
+        self.redraw(Kind::Menu);
+        self.redraw(Kind::Settings);
+        self.sync_menu();
+        self.schedule_save();
+    }
+
+    // ----- Hover card -----
+
+    fn show_card(&mut self) {
+        if self.wstate.mode != WindowMode::Compact || self.wstate.card.is_some() || !self.visible {
+            return;
+        }
+        let (Some(s), Some(vm)) = (self.widget.as_ref(), self.vm.as_ref()) else {
             return;
         };
-        let size = window.outer_size();
-        let (mp, ms) = (mon.position(), mon.size());
-        let max_x = mp.x + ms.width as i32 - size.width as i32;
-        let max_y = mp.y + ms.height as i32 - size.height as i32;
-        let x = pos.x.clamp(mp.x, max_x.max(mp.x));
-        let y = pos.y.clamp(mp.y, max_y.max(mp.y));
-        if (x, y) != (pos.x, pos.y) {
-            window.set_outer_position(PhysicalPosition::new(x, y));
+        // Below the pill, unless that would leave the screen.
+        let scale = self.scale(Kind::Widget);
+        let (_, card_h) = widget::card_geometry(vm, CardSide::Above, &self.text);
+        let pos = s.window.outer_position().unwrap_or_default();
+        let bottom = pos.y + s.window.outer_size().height as i32 + (card_h * scale) as i32;
+        let side = match s.window.current_monitor() {
+            Some(m) if bottom > m.position().y + m.size().height as i32 => CardSide::Above,
+            _ => CardSide::Below,
+        };
+        self.wstate.card = Some(side);
+        self.redraw_widget(false);
+    }
+
+    fn close_card(&mut self) {
+        self.card_due = None;
+        if self.wstate.card.take().is_some() {
+            self.redraw_widget(false);
         }
     }
 
-    fn handle(&mut self, action: Action) {
-        match action {
-            Action::Redraw => self.redraw(),
-            Action::StartDrag => {
-                if let Some(w) = &self.window {
-                    let _ = w.drag_window();
-                }
-                self.controller.drag_finished();
+    // ----- Refresh -----
+
+    fn refresh_usage(&mut self) {
+        if let Some(w) = &self.worker {
+            w.send(WorkerCommand::RefreshNow);
+        }
+        self.refreshing = Some(Refreshing {
+            started: Instant::now(),
+            wall: SystemTime::now(),
+            answered: false,
+        });
+        self.wstate.refreshing = true;
+        self.redraw_widget(false);
+    }
+
+    fn refresh_tick(&mut self, now: Instant) -> Option<Instant> {
+        let r = self.refreshing.as_ref()?;
+        let end = if r.answered {
+            r.started + REFRESH_MIN
+        } else {
+            r.started + REFRESH_MAX
+        };
+        if now < end {
+            return Some(end);
+        }
+        self.refreshing = None;
+        self.wstate.refreshing = false;
+        self.redraw_widget(false);
+        None
+    }
+
+    // ----- Gear menu -----
+
+    /// Opens the gear menu under the gear button, or at the pointer.
+    fn open_menu(&mut self, el: &ActiveEventLoop, at_pointer: bool) {
+        if self.menu_win.is_some() {
+            self.close_menu();
+            return;
+        }
+        let Some(w) = self.widget.as_ref() else { return };
+        let scale = self.scale(Kind::Menu);
+        let scene = menu::build(&self.menu_view(), self.pal(), &self.text, None);
+        let size = pixel_size(&scene, scale);
+        let wpos = w.window.outer_position().unwrap_or_default();
+        let wscene = w.scene.as_ref();
+        let gear = wscene.and_then(|sc| sc.hit_rect(Hit::Settings));
+        let mg = shadow_margin();
+        let mut pos = match (at_pointer, gear, wscene) {
+            (false, Some(gear), Some(sc)) => PhysicalPosition::new(
+                // Right edges of the two panels line up; the menu opens just under the gear.
+                wpos.x + ((sc.width - scene.width) * scale).round() as i32,
+                wpos.y + ((gear.bottom() + 6.0 - mg) * scale).round() as i32,
+            ),
+            _ => {
+                let (cx, cy) = w.controller.cursor();
+                PhysicalPosition::new(wpos.x + ((cx - mg) * scale) as i32, wpos.y + ((cy - mg) * scale) as i32)
             }
-            Action::SetMode(m) => self.set_mode(m),
-            Action::Setup(id) => self.run_setup(id),
-            Action::ShowSettingsMenu => {
-                if let (Some(w), Some(m)) = (&self.window, &self.menu) {
-                    window::show_context_menu(w, &m.menu);
-                }
+        };
+        let monitor = w.window.current_monitor();
+        if let Some(m) = &monitor {
+            // Not enough room below: open upwards from the anchor.
+            let bottom = m.position().y + m.size().height as i32;
+            if pos.y + size.1 as i32 > bottom {
+                pos.y = (pos.y - size.1 as i32).max(m.position().y);
             }
         }
+        let pos = clamp_to(monitor.as_ref(), pos, size);
+        let Some(mut s) = self.create_surface(el, "TG Monitor menu", size, pos, true, false) else {
+            return;
+        };
+        paint(&mut s, scene, scale, pos, &mut self.renderer, &mut self.text);
+        s.window.set_visible(true);
+        s.window.focus_window();
+        self.menu_win = Some(s);
+    }
+
+    fn close_menu(&mut self) {
+        if self.menu_win.take().is_some() {
+            self.menu_closed_at = Some(Instant::now());
+        }
+    }
+
+    // ----- Settings window -----
+
+    fn open_settings(&mut self, el: &ActiveEventLoop) {
+        self.close_menu();
+        if let Some(s) = &self.settings_win {
+            s.window.focus_window();
+            return;
+        }
+        let Some(w) = self.widget.as_ref() else { return };
+        let scale = w.window.scale_factor() as f32;
+        let monitor = w.window.current_monitor();
+        // Agents need the window to exist for refresh_agents; build them directly.
+        let kiro = crate::providers::cli::locate("kiro-cli", self.settings.kiro.cli_path.as_deref())
+            .map(|p| settings_ui::short_path(&p, super::home_dir().as_deref()));
+        self.agents = settings_ui::agent_infos(&self.snapshot, &self.settings, self.claude_connected(), kiro);
+        let Some(scene) = self.build_scene(Kind::Settings, None) else {
+            return;
+        };
+        let size = pixel_size(&scene, scale);
+        let pos = match &monitor {
+            Some(m) => PhysicalPosition::new(
+                m.position().x + (m.size().width as i32 - size.0 as i32) / 2,
+                m.position().y + (m.size().height as i32 - size.1 as i32) / 3,
+            ),
+            None => PhysicalPosition::new(120, 120),
+        };
+        let pos = clamp_to(monitor.as_ref(), pos, size);
+        let Some(mut s) = self.create_surface(el, "TG Monitor settings", size, pos, true, true) else {
+            return;
+        };
+        paint(&mut s, scene, scale, pos, &mut self.renderer, &mut self.text);
+        s.window.set_visible(true);
+        s.window.focus_window();
+        self.settings_win = Some(s);
+    }
+
+    fn close_settings(&mut self) {
+        self.settings_win = None;
+        self.choice_menu = None;
+        self.choices.clear();
+    }
+
+    /// A native dropdown at the pointer for one of the Settings selects.
+    fn show_choices(&mut self, items: Vec<(String, bool, Choice)>) {
+        let Some(s) = &self.settings_win else { return };
+        let menu = Menu::new();
+        let mut ids = Vec::new();
+        for (label, checked, choice) in items {
+            let item = CheckMenuItem::new(label, true, checked, None);
+            ids.push((item.id().clone(), choice));
+            let _ = menu.append(&item);
+        }
+        self.choices = ids;
+        window::show_context_menu(&s.window, &menu);
+        // Kept alive until the next dropdown: the selection arrives as an event.
+        self.choice_menu = Some(menu);
+    }
+
+    fn apply_choice(&mut self, choice: Choice) {
+        match choice {
+            Choice::Pill(id) => {
+                self.settings.primary_provider = id.key().to_owned();
+                self.settings_changed(false);
+            }
+            Choice::Scan(secs) => {
+                self.settings.process_scan_secs = secs;
+                self.settings_changed(true);
+            }
+            Choice::Usage(secs) => {
+                self.settings.usage_refresh_secs = secs;
+                self.settings_changed(true);
+            }
+        }
+    }
+
+    fn create_surface(
+        &mut self,
+        el: &ActiveEventLoop,
+        title: &str,
+        size: (u32, u32),
+        pos: PhysicalPosition<i32>,
+        on_top: bool,
+        draggable: bool,
+    ) -> Option<Surface> {
+        let attrs = WindowAttributes::default()
+            .with_title(title)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_visible(false)
+            .with_window_level(level(on_top))
+            .with_inner_size(PhysicalSize::new(size.0, size.1))
+            .with_position(pos);
+        let window = match el.create_window(window::platform_attributes(attrs)) {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::error!("cannot create window: {e}");
+                return None;
+            }
+        };
+        window::configure(&window);
+        Some(Surface {
+            window,
+            presenter: window::Presenter::new(),
+            controller: Controller::new(draggable),
+            scene: None,
+        })
+    }
+
+    // ----- Clicks -----
+
+    fn widget_command(&mut self, el: &ActiveEventLoop, cmd: WidgetCommand) {
+        match cmd {
+            WidgetCommand::SetMode(m) => self.set_mode(m),
+            WidgetCommand::ShowMenu => {
+                let just_closed = self.menu_closed_at.is_some_and(|t| t.elapsed() < MENU_REOPEN_GUARD);
+                if !just_closed {
+                    self.open_menu(el, false);
+                }
+            }
+            WidgetCommand::Refresh => self.refresh_usage(),
+            WidgetCommand::Setup(id) => self.run_setup(id),
+        }
+    }
+
+    /// A click on a control of the gear menu or the Settings window.
+    fn on_hit(&mut self, el: &ActiveEventLoop, hit: Hit) {
+        match hit {
+            Hit::Size(i) => {
+                if let Some((_, s)) = SIZES.get(i as usize) {
+                    self.set_size(*s);
+                }
+            }
+            Hit::Collapse => self.set_mode(WindowMode::Compact),
+            Hit::ToggleTopmost => self.set_topmost(!self.settings.always_on_top),
+            Hit::Refresh => self.refresh_usage(),
+            Hit::OpenSettings => self.open_settings(el),
+            Hit::OpenDataFolder => system::open_path(&self.data_dir),
+            Hit::HideWidget => self.set_visible(false),
+            Hit::Quit => {
+                self.save_now();
+                el.exit();
+            }
+            Hit::Close => self.close_settings(),
+            Hit::Tab(t) => {
+                self.tab = t;
+                if t == SettingsTab::Agents {
+                    self.refresh_agents();
+                }
+                if let Some(s) = self.settings_win.as_mut() {
+                    s.controller.reset();
+                }
+                self.redraw(Kind::Settings);
+            }
+            Hit::Theme(t) => {
+                self.settings.theme = t;
+                self.settings_changed(false);
+            }
+            Hit::Footer(f) => {
+                self.settings.footer = f;
+                self.settings_changed(false);
+            }
+            Hit::PillProvider => {
+                let current = ProviderId::from_key(&self.settings.primary_provider);
+                let items = self
+                    .snapshot
+                    .providers
+                    .iter()
+                    .filter(|p| p.installed && !self.settings.provider(p.id).disabled)
+                    .map(|p| (p.display_name.to_owned(), Some(p.id) == current, Choice::Pill(p.id)))
+                    .collect();
+                self.show_choices(items);
+            }
+            Hit::ToggleClickThrough => self.set_click_through(!self.settings.click_through),
+            Hit::ToggleLaunchAtLogin => self.toggle_launch_at_login(),
+            Hit::ScanInterval => {
+                let cur = self.settings.process_scan_secs;
+                let items = settings_ui::SCAN_CHOICES
+                    .iter()
+                    .map(|&s| (settings_ui::scan_label(s), s == cur, Choice::Scan(s)))
+                    .collect();
+                self.show_choices(items);
+            }
+            Hit::UsageInterval => {
+                let cur = self.settings.usage_refresh_secs;
+                let items = settings_ui::USAGE_CHOICES
+                    .iter()
+                    .map(|&s| (settings_ui::usage_label(s), s == cur, Choice::Usage(s)))
+                    .collect();
+                self.show_choices(items);
+            }
+            Hit::AgentAction(id) => self.agent_action(id),
+            Hit::AgentShow(id) => {
+                let p = self.settings.provider_mut(id);
+                p.disabled = !p.disabled;
+                self.refresh_agents();
+                self.settings_changed(true);
+            }
+            Hit::Settings | Hit::Minimize | Hit::Expand | Hit::Setup(_) => {}
+        }
+    }
+
+    fn agent_action(&mut self, id: ProviderId) {
+        let label = self.agents.iter().find(|a| a.id == id).and_then(|a| a.action);
+        match (id, label) {
+            (ProviderId::Claude, _) => self.toggle_claude_connection(),
+            (ProviderId::Kiro, Some("Get CLI")) => system::open_path(Path::new(KIRO_CLI_DOCS)),
+            (ProviderId::Kiro, Some(_)) => self.kiro_login(),
+            _ => {}
+        }
+        self.refresh_agents();
     }
 
     fn command(&mut self, cmd: MenuCommand, el: &ActiveEventLoop) {
         match cmd {
             MenuCommand::ToggleVisible => self.set_visible(!self.visible),
-            MenuCommand::ToggleCompact => {
-                if let Some(a) = self.controller.set_mode(self.controller.mode.toggled()) {
-                    self.handle(a);
+            MenuCommand::ToggleCompact => self.set_mode(self.wstate.mode.toggled()),
+            MenuCommand::ToggleTopmost => self.set_topmost(!self.settings.always_on_top),
+            MenuCommand::ToggleClickThrough => self.set_click_through(!self.settings.click_through),
+            MenuCommand::ToggleLaunchAtLogin => self.toggle_launch_at_login(),
+            MenuCommand::Size(s) => self.set_size(s),
+            MenuCommand::Refresh => self.refresh_usage(),
+            MenuCommand::OpenSettings => {
+                if !self.visible {
+                    self.set_visible(true);
                 }
-            }
-            MenuCommand::ToggleTopmost => {
-                self.settings.always_on_top = !self.settings.always_on_top;
-                if let Some(w) = &self.window {
-                    w.set_window_level(level(self.settings.always_on_top));
-                }
-                self.redraw();
-            }
-            MenuCommand::ToggleClickThrough => {
-                self.settings.click_through = !self.settings.click_through;
-                if let Some(w) = &self.window {
-                    let _ = w.set_cursor_hittest(!self.settings.click_through);
-                }
-                self.controller.pointer_left();
-                self.redraw();
-            }
-            MenuCommand::ToggleLaunchAtLogin => {
-                let want = !system::is_launch_at_login();
-                match system::set_launch_at_login(want) {
-                    Ok(()) => self.settings.launch_at_login = want,
-                    Err(e) => tracing::warn!("cannot change launch at login: {e}"),
-                }
-            }
-            MenuCommand::Size(s) => {
-                self.settings.ui_scale = s;
-                self.refresh_view(true);
-                self.keep_on_screen();
-            }
-            MenuCommand::Refresh => {
-                if let Some(w) = &self.worker {
-                    w.send(WorkerCommand::RefreshNow);
-                }
+                self.open_settings(el);
             }
             MenuCommand::ClaudeSetup => self.toggle_claude_connection(),
             MenuCommand::OpenDataFolder => system::open_path(&self.data_dir),
             MenuCommand::Quit => {
                 self.save_now();
                 el.exit();
-                return;
             }
-        }
-        self.sync_menu();
-        self.schedule_save();
-    }
-
-    fn refresh_usage(&self) {
-        if let Some(w) = &self.worker {
-            w.send(WorkerCommand::RefreshNow);
         }
     }
 
     /// The button on a provider's row: Connect (Claude), Get CLI / Sign in (Kiro).
-    fn run_setup(&mut self, id: crate::core::state::ProviderId) {
-        use crate::core::state::SetupAction;
+    fn run_setup(&mut self, id: ProviderId) {
         let Some(action) = self.snapshot.provider(id).and_then(|p| p.setup) else {
             return;
         };
         match action {
             SetupAction::ConnectClaude => self.connect_claude(),
             SetupAction::InstallKiroCli => system::open_path(Path::new(KIRO_CLI_DOCS)),
-            SetupAction::SignInKiro => {
-                let cli_path = self.settings.kiro.cli_path.as_deref();
-                match crate::providers::cli::locate("kiro-cli", cli_path) {
-                    Some(cli) => {
-                        if let Err(e) = system::run_in_terminal(&cli, &["login"], &self.data_dir) {
-                            system::alert("Kiro sign-in", &format!("Could not start `kiro-cli login`: {e}"));
-                        }
-                    }
-                    None => system::open_path(Path::new(KIRO_CLI_DOCS)),
+            SetupAction::SignInKiro => self.kiro_login(),
+        }
+    }
+
+    fn kiro_login(&self) {
+        let cli_path = self.settings.kiro.cli_path.as_deref();
+        match crate::providers::cli::locate("kiro-cli", cli_path) {
+            Some(cli) => {
+                if let Err(e) = system::run_in_terminal(&cli, &["login"], &self.data_dir) {
+                    system::alert("Kiro sign-in", &format!("Could not start `kiro-cli login`: {e}"));
                 }
             }
+            None => system::open_path(Path::new(KIRO_CLI_DOCS)),
         }
     }
 
     fn toggle_claude_connection(&mut self) {
         use crate::providers::claude::connect;
         let Some(file) = connect::settings_path() else { return };
-        if !connect::is_connected(&file) {
+        if !self.claude_connected() {
             self.connect_claude();
             return;
         }
         let question = format!(
-            "Remove AI Monitor from Claude Code's status line?\n\n{}\n\nYour previous status line, if you had one, is restored.",
+            "Remove TG Monitor from Claude Code's status line?\n\n{}\n\nYour previous status line, if you had one, is restored.",
             file.display()
         );
         if system::confirm("Disconnect Claude usage", &question, "Disconnect") {
@@ -403,6 +954,7 @@ impl Shell {
             self.refresh_usage();
         }
         self.sync_menu();
+        self.refresh_agents();
     }
 
     /// Adds the status line bridge to Claude Code's settings, after the user confirms.
@@ -411,7 +963,7 @@ impl Shell {
         let Some(file) = connect::settings_path() else { return };
         let question = format!(
             "Claude Code shares your 5-hour and weekly limits only with its status line command.\n\n\
-             AI Monitor will set that command in:\n{}\n\n\
+             TG Monitor will set that command in:\n{}\n\n\
              • A backup of the file is saved first.\n\
              • Nothing else in the file changes.\n\
              • A status line you already use keeps working.\n\n\
@@ -421,38 +973,39 @@ impl Shell {
         if !system::confirm("Connect Claude usage", &question, "Connect") {
             return;
         }
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ai-monitor"));
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tg-monitor"));
         match connect::connect(&file, &exe, &self.data_dir) {
             Ok(()) => system::alert(
                 "Claude usage connected",
                 "Your limits appear after your next reply in Claude Code.\n\n\
-                 If you move AI Monitor to another folder, click Connect again.",
+                 If you move TG Monitor to another folder, click Connect again.",
             ),
             Err(e) => {
                 system::alert(
                     "Connect Claude usage",
-                    &format!("{e}\n\nAI Monitor will open the manual steps instead."),
+                    &format!("{e}\n\nTG Monitor will open the manual steps instead."),
                 );
                 self.open_claude_setup();
             }
         }
         self.refresh_usage();
         self.sync_menu();
+        self.refresh_agents();
     }
 
     fn open_claude_setup(&self) {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ai-monitor"));
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tg-monitor"));
         let snippet = crate::providers::claude::statusline::settings_snippet(&exe);
         let text = format!(
-            "Rust AI Monitor: Claude usage setup\n\
-             ====================================\n\n\
+            "TG Monitor: Claude usage setup\n\
+             ==============================\n\n\
              Claude Code reports your 5-hour and weekly limits to its status line command\n\
-             (https://code.claude.com/docs/en/statusline). To let AI Monitor show them, add\n\
+             (https://code.claude.com/docs/en/statusline). To let TG Monitor show them, add\n\
              this to ~/.claude/settings.json (merge it with your existing settings):\n\n\
              {snippet}\n\n\
              Already using a status line? Keep it by chaining it:\n\
              \"command\": \"<the command above> --chain <your previous command>\"\n\n\
-             AI Monitor never reads credentials. It stores only the rate-limit\n\
+             TG Monitor never reads credentials. It stores only the rate-limit\n\
              percentages and reset times, in:\n\
              {}\n",
             crate::providers::claude_usage_file(&self.data_dir).display()
@@ -464,47 +1017,34 @@ impl Shell {
         }
     }
 
-    fn create_window(&mut self, el: &ActiveEventLoop) {
-        self.refresh_view(true);
-        let scene = self.scene.take().unwrap_or_else(|| {
-            scene::build(
-                self.controller.mode,
-                self.vm.as_ref().expect("view model"),
-                None,
-                &self.text,
-            )
-        });
+    fn create_widget(&mut self, el: &ActiveEventLoop) {
+        self.vm = Some(ViewModel::build(
+            &self.snapshot,
+            &self.settings,
+            SystemTime::now(),
+            self.utc_offset,
+        ));
         let monitor = el.primary_monitor().or_else(|| el.available_monitors().next());
         let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0) as f32 * self.settings.ui_scale;
-        let (w, h) = pixel_size(&scene, scale);
-        let position = self.initial_position(el, w, h);
-
-        let attrs = WindowAttributes::default()
-            .with_title("AI Monitor")
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_visible(false)
-            .with_window_level(level(self.settings.always_on_top))
-            .with_inner_size(PhysicalSize::new(w, h))
-            .with_position(position);
-        let window = match el.create_window(window::platform_attributes(attrs)) {
-            Ok(w) => w,
-            Err(e) => {
-                tracing::error!("cannot create window: {e}");
-                el.exit();
-                return;
-            }
+        let Some(scene) = self.build_scene(Kind::Widget, None) else {
+            return;
         };
-        window::configure(&window);
+        let size = pixel_size(&scene, scale);
+        let position = self.initial_position(el, size.0, size.1);
+        let Some(s) = self.create_surface(el, "TG Monitor", size, position, self.settings.always_on_top, true) else {
+            el.exit();
+            return;
+        };
         if self.settings.click_through {
-            let _ = window.set_cursor_hittest(false);
+            let _ = s.window.set_cursor_hittest(false);
         }
-        self.window = Some(window);
-        self.redraw();
+        self.system_dark = s.window.theme().map(|t| t == Theme::Dark);
+        self.widget = Some(s);
+        self.redraw_widget(false);
         if self.visible
-            && let Some(w) = &self.window
+            && let Some(s) = &self.widget
         {
-            w.set_visible(true);
+            s.window.set_visible(true);
         }
     }
 
@@ -529,6 +1069,113 @@ impl Shell {
                 )
             }
             None => PhysicalPosition::new(100, 100 + h as i32 / 100),
+        }
+    }
+
+    // ----- Input -----
+
+    fn pointer_event(&mut self, el: &ActiveEventLoop, kind: Kind, event: &WindowEvent) {
+        let scale = self.scale(kind) as f64;
+        let action = {
+            let Some(s) = self.surface_mut(kind) else { return };
+            let Some(scene) = s.scene.as_ref() else { return };
+            match event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    s.controller
+                        .pointer_moved((position.x / scale) as f32, (position.y / scale) as f32, scene)
+                }
+                WindowEvent::CursorLeft { .. } => s.controller.pointer_left(),
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    s.controller.pointer_down(scene);
+                    None
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                    ..
+                } => s.controller.pointer_up(scene),
+                _ => None,
+            }
+        };
+
+        if kind == Kind::Widget {
+            match event {
+                WindowEvent::CursorMoved { .. } => {
+                    if self.wstate.mode == WindowMode::Compact && self.wstate.card.is_none() && self.card_due.is_none()
+                    {
+                        self.card_due = Some(Instant::now() + CARD_DELAY);
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => self.close_card(),
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                } => self.card_due = None,
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Right,
+                    ..
+                } => self.open_menu(el, true),
+                _ => {}
+            }
+        }
+
+        let Some(action) = action else { return };
+        match action {
+            Action::Redraw => self.redraw(kind),
+            Action::StartDrag => {
+                if kind == Kind::Widget {
+                    self.close_card();
+                    self.close_menu();
+                }
+                if let Some(s) = self.surface_mut(kind) {
+                    let _ = s.window.drag_window();
+                    s.controller.drag_finished();
+                }
+            }
+            Action::Click(hit) => match kind {
+                Kind::Widget => {
+                    if let Some(cmd) = widget_click(self.wstate.mode, hit) {
+                        self.widget_command(el, cmd);
+                    }
+                }
+                Kind::Menu => {
+                    let Some(hit) = hit else { return };
+                    // The size control and the switch stay in the menu; everything else closes it.
+                    let keep_open = matches!(hit, Hit::Size(_) | Hit::ToggleTopmost);
+                    if !keep_open {
+                        self.close_menu();
+                    }
+                    self.on_hit(el, hit);
+                }
+                Kind::Settings => {
+                    if let Some(hit) = hit {
+                        self.on_hit(el, hit);
+                    }
+                }
+            },
+        }
+    }
+
+    fn key_event(&mut self, kind: Kind, key: &Key) {
+        match (kind, key) {
+            (Kind::Menu, Key::Named(NamedKey::Escape)) => self.close_menu(),
+            (Kind::Settings, Key::Named(NamedKey::Escape)) => self.close_settings(),
+            (Kind::Widget, Key::Character(c)) if c.eq_ignore_ascii_case("m") => {
+                let primary = if cfg!(target_os = "macos") {
+                    self.modifiers.super_key() || self.modifiers.control_key()
+                } else {
+                    self.modifiers.control_key()
+                };
+                if primary && !self.modifiers.alt_key() {
+                    self.set_mode(self.wstate.mode.toggled());
+                }
+            }
+            _ => {}
         }
     }
 
@@ -574,6 +1221,7 @@ impl Shell {
                 (p.id.key().to_owned(), v)
             })
             .collect();
+        let window = self.widget.as_ref().map(|s| &s.window);
         let report = serde_json::json!({
             "mode": format!("{:?}", self.settings.mode),
             "os": std::env::consts::OS,
@@ -588,9 +1236,11 @@ impl Shell {
             "presents_total": self.presents,
             "presents_after_warmup": self.presents - b.presents_at_warmup.unwrap_or(self.presents),
             "scan_ms": self.snapshot.scan_duration.as_secs_f64() * 1000.0,
-            "window_px": self.window.as_ref().map(|w| { let s = w.inner_size(); [s.width, s.height] }),
-            "scale_factor": self.window.as_ref().map(|w| w.scale_factor()),
+            "window_px": window.map(|w| { let s = w.inner_size(); [s.width, s.height] }),
+            "scale_factor": window.map(|w| w.scale_factor()),
             "font_loaded": self.text.has_font(),
+            "machine_cpu_percent": self.snapshot.machine.cpu_percent,
+            "machine_memory_used": self.snapshot.machine.memory_used,
             "sessions": sessions,
             "usage": usage,
         });
@@ -600,67 +1250,55 @@ impl Shell {
     }
 }
 
-fn level(on_top: bool) -> WindowLevel {
-    if on_top {
-        WindowLevel::AlwaysOnTop
-    } else {
-        WindowLevel::Normal
-    }
-}
-
 impl ApplicationHandler<UserEvent> for Shell {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if self.widget.is_some() {
             return;
         }
         // On macOS, tray and hotkey must be created once the event loop runs.
         let menu = AppMenu::new(&self.settings);
         self.tray = super::tray::build_tray(&menu.menu);
-        self.menu = Some(menu);
+        self.tray_menu = Some(menu);
         self.hotkey = Hotkey::register();
-        self.create_window(el);
+        self.create_widget(el);
         self.sync_menu();
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let scale = self.scale() as f64;
-        match event {
-            WindowEvent::CursorMoved { position, .. } => {
-                let Some(scene) = &self.scene else { return };
-                if let Some(a) =
-                    self.controller
-                        .pointer_moved((position.x / scale) as f32, (position.y / scale) as f32, scene)
-                {
-                    self.handle(a);
-                }
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(kind) = self.kind_of(id) else { return };
+        match &event {
+            WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. } | WindowEvent::MouseInput { .. } => {
+                self.pointer_event(el, kind, &event)
             }
-            WindowEvent::CursorLeft { .. } => {
-                if let Some(a) = self.controller.pointer_left() {
-                    self.handle(a);
-                }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
+                self.key_event(kind, &key.logical_key)
             }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let Some(scene) = &self.scene else { return };
-                match (button, state) {
-                    (MouseButton::Left, ElementState::Pressed) => self.controller.pointer_down(scene),
-                    (MouseButton::Left, ElementState::Released) => {
-                        if let Some(a) = self.controller.pointer_up(scene) {
-                            self.handle(a);
-                        }
-                    }
-                    (MouseButton::Right, ElementState::Released) => self.handle(Action::ShowSettingsMenu),
-                    _ => {}
-                }
-            }
-            WindowEvent::Moved(pos) => {
+            WindowEvent::Focused(false) if kind == Kind::Menu => self.close_menu(),
+            WindowEvent::Moved(pos) if kind == Kind::Widget => {
                 if self.visible && self.bench.is_none() {
-                    self.settings.position = Some(SavedPosition { x: pos.x, y: pos.y });
+                    // Save the pill's own place, not the one shifted for its card.
+                    self.settings.position = Some(SavedPosition {
+                        x: pos.x + self.card_offset.0,
+                        y: pos.y + self.card_offset.1,
+                    });
                     self.schedule_save();
                 }
             }
-            WindowEvent::ScaleFactorChanged { .. } => self.refresh_view(true),
-            WindowEvent::CloseRequested => self.set_visible(false),
-            WindowEvent::Destroyed => el.exit(),
+            WindowEvent::ThemeChanged(t) => {
+                let dark = Some(*t == Theme::Dark);
+                if dark != self.system_dark {
+                    self.system_dark = dark;
+                    self.redraw_all();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => self.redraw(kind),
+            WindowEvent::CloseRequested => match kind {
+                Kind::Widget => self.set_visible(false),
+                Kind::Menu => self.close_menu(),
+                Kind::Settings => self.close_settings(),
+            },
+            WindowEvent::Destroyed if kind == Kind::Widget => el.exit(),
             _ => {}
         }
     }
@@ -673,11 +1311,22 @@ impl ApplicationHandler<UserEvent> for Shell {
                 {
                     b.cpu_samples.push(s.metrics.cpu_percent);
                 }
+                if let Some(r) = self.refreshing.as_mut()
+                    && s.providers.iter().any(|p| p.last_updated.is_some_and(|t| t >= r.wall))
+                {
+                    r.answered = true;
+                }
                 self.snapshot = s;
                 self.refresh_view(false);
+                if self.tab == SettingsTab::Agents {
+                    self.refresh_agents();
+                }
             }
             UserEvent::Menu(id) => {
-                if let Some(cmd) = self.menu.as_ref().and_then(|m| m.command(&id)) {
+                if let Some((_, choice)) = self.choices.iter().find(|(cid, _)| *cid == id) {
+                    let choice = *choice;
+                    self.apply_choice(choice);
+                } else if let Some(cmd) = self.tray_menu.as_ref().and_then(|m| m.command(&id)) {
                     self.command(cmd, el);
                 }
             }
@@ -695,18 +1344,31 @@ impl ApplicationHandler<UserEvent> for Shell {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if self.save_at.is_some_and(|t| Instant::now() >= t) {
+        let now = Instant::now();
+        if self.save_at.is_some_and(|t| now >= t) {
             self.save_now();
         }
+        if self.card_due.is_some_and(|t| now >= t) {
+            self.card_due = None;
+            self.show_card();
+        }
+        let refresh_wake = self.refresh_tick(now);
         self.bench_tick(el);
-        let mut wake: Option<Instant> = self.save_at;
+        let mut wake: Option<Instant> = None;
+        let mut at = |t: Option<Instant>| {
+            if let Some(t) = t {
+                wake = Some(wake.map_or(t, |w| w.min(t)));
+            }
+        };
+        at(self.save_at);
+        at(self.card_due);
+        at(refresh_wake);
         if let Some(b) = &self.bench {
-            let next = if b.presents_at_warmup.is_none() {
+            at(Some(if b.presents_at_warmup.is_none() {
                 b.started + BENCH_WARMUP
             } else {
                 b.until
-            };
-            wake = Some(wake.map_or(next, |w| w.min(next)));
+            }));
         }
         el.set_control_flow(match wake {
             Some(t) => ControlFlow::WaitUntil(t),

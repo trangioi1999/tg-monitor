@@ -3,8 +3,10 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::core::config::Settings;
-use crate::core::state::{ProviderId, ProviderStatus, SetupAction, Snapshot, UsagePeriod, UsageState, UsageWindow};
+use crate::core::config::{FooterMode, Settings};
+use crate::core::state::{
+    MachineMetrics, ProviderId, ProviderStatus, SetupAction, Snapshot, UsagePeriod, UsageState, UsageWindow,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowStatus {
@@ -12,29 +14,96 @@ pub enum RowStatus {
     Idle,
 }
 
+/// One line of the meter grid: "5 hours ▬▬▬ 68% 2h 14m".
 #[derive(Debug, Clone, PartialEq)]
-pub struct BarView {
+pub struct MeterView {
     pub label: String,
     /// 0.0–1.0 fill.
     pub fraction: f32,
-    pub value: String,
     pub percentage: f64,
+    pub value: String,
+    /// Time left until the window resets, or its reset date.
+    pub reset: String,
+}
+
+/// "650 / 1,000 credits · Resets Jan 1".
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreditsView {
+    pub used: String,
+    pub limit: String,
+    pub unit: &'static str,
+    pub reset: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RingView {
+    pub fraction: f32,
+    pub percentage: f64,
+    pub label: String,
+}
+
+/// A row's setup offer: why usage is missing, the button, and what it does.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetupView {
+    pub action: SetupAction,
+    pub status: &'static str,
+    pub button: &'static str,
+    /// Filled (primary) button, else outlined.
+    pub primary: bool,
+    /// The button opens something outside the app (shows ↗).
+    pub external: bool,
+    pub hint: &'static str,
+    /// Shown after the hint in the monospace font ("kiro-cli login").
+    pub hint_code: Option<&'static str>,
+}
+
+impl SetupView {
+    pub fn of(action: SetupAction) -> SetupView {
+        match action {
+            SetupAction::ConnectClaude => SetupView {
+                action,
+                status: "Usage not connected",
+                button: "Connect",
+                primary: true,
+                external: false,
+                hint: "Adds a status line to Claude Code so the monitor can read your 5-hour and weekly limits. Your old settings are backed up.",
+                hint_code: None,
+            },
+            SetupAction::SignInKiro => SetupView {
+                action,
+                status: "Not signed in",
+                button: "Sign in",
+                primary: false,
+                external: true,
+                hint: "Opens a terminal with",
+                hint_code: Some("kiro-cli login"),
+            },
+            SetupAction::InstallKiroCli => SetupView {
+                action,
+                status: "Kiro CLI not installed",
+                button: "Get CLI",
+                primary: false,
+                external: true,
+                hint: "Credits are read with Kiro CLI. Opens its install page.",
+                hint_code: None,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowView {
     pub id: ProviderId,
     pub name: String,
+    /// Plan from the usage source ("PRO"). Never guessed.
+    pub tag: Option<String>,
     pub status: RowStatus,
-    /// Big number on the right ("68%"), or "—" when usage is unavailable.
-    pub headline: String,
-    /// Caption under the headline ("5h limit", "Credits", "Unavailable").
-    pub caption: String,
-    pub bars: Vec<BarView>,
-    /// A dim line under the bars (reset countdown, or why usage is unavailable).
+    pub ring: Option<RingView>,
+    pub meters: Vec<MeterView>,
+    pub credits: Option<CreditsView>,
+    /// Why usage is missing, or "Checking usage…".
     pub note: Option<String>,
-    /// A button on the row that makes usage available (Connect, Sign in, …).
-    pub setup: Option<SetupAction>,
+    pub setup: Option<SetupView>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,12 +113,40 @@ pub struct IdleGroupView {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum FooterView {
+    Machine {
+        cpu: String,
+        cpu_fraction: f32,
+        ram: String,
+        ram_fraction: f32,
+    },
+    App {
+        memory: String,
+        cpu: String,
+        updated: Option<String>,
+    },
+}
+
+/// A line of the pill's hover card for a provider other than the pill's own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardRow {
+    pub id: ProviderId,
+    pub title: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct CompactView {
     pub provider: ProviderId,
     pub active: u32,
     pub percentage: Option<String>,
     pub fraction: Option<f32>,
     pub bar_percentage: f64,
+    /// Hover card: "Claude · 2 sessions", its meters or credits, then the other providers.
+    pub card_title: String,
+    pub card_meters: Vec<MeterView>,
+    pub card_line: Option<String>,
+    pub others: Vec<CardRow>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,10 +154,9 @@ pub struct ViewModel {
     pub active_total: u32,
     pub rows: Vec<RowView>,
     pub idle_group: Option<IdleGroupView>,
-    pub memory: String,
-    pub cpu: String,
-    pub updated: String,
+    pub footer: FooterView,
     pub compact: CompactView,
+    /// Tray icon tooltip.
     pub tooltip: String,
 }
 
@@ -83,6 +179,18 @@ pub fn format_cpu(percent: f32) -> String {
     } else {
         format!("{percent:.0}%")
     }
+}
+
+/// "11.2 / 16 GB": used with one decimal, the total rounded as people quote it.
+pub fn format_ram(used: u64, total: u64) -> String {
+    let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+    let t = gib(total);
+    let total_s = if t >= 10.0 {
+        format!("{:.0}", t.round())
+    } else {
+        format!("{t:.1}").trim_end_matches(".0").to_owned()
+    };
+    format!("{:.1} / {total_s} GB", gib(used))
 }
 
 pub fn format_percentage(p: f64) -> String {
@@ -111,34 +219,97 @@ pub fn format_clock(t: SystemTime, utc_offset_secs: i32) -> String {
     format!("{:02}:{:02}:{:02}", day / 3600, (day / 60) % 60, day % 60)
 }
 
-fn countdown_to(w: &UsageWindow, now: SystemTime) -> Option<String> {
-    w.resets_at
-        .map(|r| format_countdown(r.duration_since(now).unwrap_or_default()))
+/// "650", "1,000", "42.5".
+pub fn format_amount(v: f64) -> String {
+    let rounded = (v * 10.0).round() / 10.0;
+    let int = rounded.trunc() as i64;
+    let mut digits = int.abs().to_string();
+    let mut out = String::new();
+    while digits.len() > 3 {
+        let tail = digits.split_off(digits.len() - 3);
+        out = format!(",{tail}{out}");
+    }
+    out = format!("{}{digits}{out}", if int < 0 { "-" } else { "" });
+    let frac = (rounded - rounded.trunc()).abs();
+    if frac >= 0.05 {
+        out.push_str(&format!(".{}", (frac * 10.0).round() as u8));
+    }
+    out
 }
 
-fn caption_for(w: &UsageWindow) -> String {
-    match w.period {
-        UsagePeriod::FiveHours => "5h limit".into(),
-        UsagePeriod::Weekly if w.label == "Weekly" => "Weekly limit".into(),
-        _ => w.label.to_string(),
+/// Kiro prints reset dates as MM/DD ("01/01"). Shown as "Jan 1"; anything else as given.
+pub fn format_reset_date(label: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let parts: Vec<&str> = label.trim().split('/').collect();
+    if let [m, d] = parts.as_slice()
+        && let (Ok(m), Ok(d)) = (m.parse::<usize>(), d.parse::<u32>())
+        && (1..=12).contains(&m)
+        && (1..=31).contains(&d)
+    {
+        return format!("{} {d}", MONTHS[m - 1]);
+    }
+    label.trim().to_owned()
+}
+
+/// "KIRO PRO+" → "PRO+": the plan without the product name.
+fn plan_tag(plan: &str, provider_name: &str) -> Option<String> {
+    let mut words: Vec<&str> = plan.split_whitespace().collect();
+    if words.len() > 1 && words[0].eq_ignore_ascii_case(provider_name.split_whitespace().next().unwrap_or("")) {
+        words.remove(0);
+    }
+    let tag = words.join(" ").to_uppercase();
+    (!tag.is_empty() && tag.chars().count() <= 10).then_some(tag)
+}
+
+fn reset_of(w: &UsageWindow, now: SystemTime) -> String {
+    match (w.resets_at, &w.reset_label) {
+        (Some(r), _) => format_countdown(r.duration_since(now).unwrap_or_default()),
+        (None, Some(label)) => format_reset_date(label),
+        (None, None) => String::new(),
     }
 }
 
-fn bar_for(w: &UsageWindow) -> BarView {
+fn meter_for(w: &UsageWindow, now: SystemTime) -> MeterView {
     let label = match w.period {
-        UsagePeriod::FiveHours => "5-hour usage".to_string(),
-        UsagePeriod::Weekly if w.label == "Weekly" => "Weekly usage".to_string(),
+        UsagePeriod::FiveHours => "5 hours".to_string(),
+        UsagePeriod::Weekly if w.label == "Weekly" => "Week".to_string(),
         _ => w.label.to_string(),
     };
     let value = match (w.used, w.limit, w.label) {
         (Some(u), Some(l), "Spend") => format!("${u:.0}/${l:.0}"),
         _ => format_percentage(w.percentage),
     };
-    BarView {
+    MeterView {
         label,
         fraction: (w.percentage / 100.0).clamp(0.0, 1.0) as f32,
-        value,
         percentage: w.percentage,
+        value,
+        reset: reset_of(w, now),
+    }
+}
+
+fn credits_for(w: &UsageWindow) -> Option<CreditsView> {
+    let (used, limit) = (w.used?, w.limit?);
+    if w.label == "Spend" {
+        return None;
+    }
+    Some(CreditsView {
+        used: format_amount(used),
+        limit: format_amount(limit),
+        unit: "credits",
+        reset: w
+            .reset_label
+            .as_deref()
+            .map(|l| format!("Resets {}", format_reset_date(l))),
+    })
+}
+
+fn sessions_text(n: u32) -> String {
+    match n {
+        1 => "1 session".into(),
+        n => format!("{n} sessions"),
     }
 }
 
@@ -148,71 +319,73 @@ fn row_for(p: &ProviderStatus, now: SystemTime) -> RowView {
     } else {
         RowStatus::Idle
     };
-    let (headline, caption, bars, note) = match &p.usage {
-        UsageState::Available { windows, plan, .. } => {
-            let primary = &windows[0];
-            let bars: Vec<BarView> = windows.iter().map(bar_for).collect();
-            let resets: Vec<String> = windows
-                .iter()
-                .filter_map(|w| {
-                    let short = match w.period {
-                        UsagePeriod::FiveHours => "5h",
-                        _ => w.label,
-                    };
-                    countdown_to(w, now)
-                        .map(|c| (short, c))
-                        .or_else(|| w.reset_label.as_ref().map(|d| ("", d.clone())))
-                })
-                .take(2)
-                .enumerate()
-                .map(|(k, (short, c))| match (k, short) {
-                    (_, "") => format!("Resets on {c}"),
-                    (0, _) => format!("{short} resets in {c}"),
-                    _ => format!("{short} in {c}"),
-                })
-                .collect();
-            let mut note = resets.join(" · ");
-            if let Some(plan) = plan {
-                note = if note.is_empty() {
-                    plan.clone()
-                } else {
-                    format!("{plan} · {note}")
-                };
-            }
-            (
-                format_percentage(primary.percentage),
-                caption_for(primary),
-                bars,
-                (!note.is_empty()).then_some(note),
-            )
-        }
-        UsageState::Unavailable(reason) if p.setup.is_some() => ("".into(), "".into(), vec![], Some(reason.clone())),
-        UsageState::Unavailable(reason) => ("—".into(), "Unavailable".into(), vec![], Some(reason.clone())),
-        UsageState::NotChecked => ("—".into(), "Checking…".into(), vec![], None),
-    };
-    RowView {
+    let mut row = RowView {
         id: p.id,
         name: p.display_name.to_string(),
+        tag: None,
         status,
-        headline,
-        caption,
-        bars,
-        note,
-        setup: p.setup,
+        ring: None,
+        meters: Vec::new(),
+        credits: None,
+        note: None,
+        setup: None,
+    };
+    match &p.usage {
+        UsageState::Available { windows, plan, .. } => {
+            let primary = &windows[0];
+            row.tag = plan.as_deref().and_then(|pl| plan_tag(pl, p.display_name));
+            row.ring = Some(RingView {
+                fraction: (primary.percentage / 100.0).clamp(0.0, 1.0) as f32,
+                percentage: primary.percentage,
+                label: format_percentage(primary.percentage),
+            });
+            // Credits (Kiro) read better as amounts. Percent windows go in the meter grid.
+            match credits_for(primary) {
+                Some(c) if windows.len() == 1 => row.credits = Some(c),
+                _ => row.meters = windows.iter().map(|w| meter_for(w, now)).collect(),
+            }
+        }
+        UsageState::Unavailable(_) if p.setup.is_some() => row.setup = p.setup.map(SetupView::of),
+        UsageState::Unavailable(reason) => row.note = Some(reason.clone()),
+        UsageState::NotChecked => row.note = Some("Checking usage…".into()),
+    }
+    row
+}
+
+fn card_value(row: &RowView) -> String {
+    if let Some(c) = &row.credits {
+        format!("{} / {}", c.used, c.limit)
+    } else if let Some(r) = &row.ring {
+        r.label.clone()
+    } else if let Some(s) = &row.setup {
+        s.status.to_owned()
+    } else {
+        "—".into()
+    }
+}
+
+fn card_title(row: &RowView) -> String {
+    match row.status {
+        RowStatus::Running(n) => format!("{} · {}", row.name, sessions_text(n)),
+        RowStatus::Idle => format!("{} · idle", row.name),
     }
 }
 
 fn tooltip_line(p: &ProviderStatus, now: SystemTime) -> String {
     let status = match p.activity.active_sessions {
         0 => "idle".to_string(),
-        1 => "1 session".to_string(),
-        n => format!("{n} sessions"),
+        n => sessions_text(n),
     };
     let usage = match &p.usage {
         UsageState::Available { windows, .. } => windows
             .iter()
-            .map(|w| match countdown_to(w, now) {
-                Some(c) => format!("{} {} (resets in {c})", w.label, format_percentage(w.percentage)),
+            .map(|w| match w.resets_at {
+                Some(_) => format!(
+                    "{} {} (resets in {})",
+                    w.label,
+                    format_percentage(w.percentage),
+                    reset_of(w, now)
+                ),
                 None => format!("{} {}", w.label, format_percentage(w.percentage)),
             })
             .collect::<Vec<_>>()
@@ -223,77 +396,122 @@ fn tooltip_line(p: &ProviderStatus, now: SystemTime) -> String {
     format!("{}: {status}; {usage}", p.display_name)
 }
 
+fn footer_for(snapshot: &Snapshot, settings: &Settings, updated: Option<String>) -> FooterView {
+    match settings.footer {
+        FooterMode::Machine => {
+            let MachineMetrics {
+                cpu_percent,
+                memory_used,
+                memory_total,
+            } = snapshot.machine;
+            FooterView::Machine {
+                cpu: cpu_percent.map(|c| format!("{c:.0}%")).unwrap_or_else(|| "—".into()),
+                cpu_fraction: cpu_percent.unwrap_or(0.0) / 100.0,
+                ram: if memory_total > 0 {
+                    format_ram(memory_used, memory_total)
+                } else {
+                    "—".into()
+                },
+                ram_fraction: if memory_total > 0 {
+                    memory_used as f32 / memory_total as f32
+                } else {
+                    0.0
+                },
+            }
+        }
+        FooterMode::App => FooterView::App {
+            memory: format_memory(snapshot.metrics.memory_bytes),
+            cpu: format_cpu(snapshot.metrics.cpu_percent),
+            updated,
+        },
+    }
+}
+
 impl ViewModel {
     pub fn build(snapshot: &Snapshot, settings: &Settings, now: SystemTime, utc_offset_secs: i32) -> ViewModel {
+        let shown: Vec<&ProviderStatus> = snapshot
+            .providers
+            .iter()
+            .filter(|p| !settings.provider(p.id).disabled)
+            .collect();
         let mut rows = Vec::new();
         let mut idle = Vec::new();
         // Only tools found on this machine (installed, used before, or running) are shown.
-        for p in &snapshot.providers {
+        for p in &shown {
             let has_usage = matches!(p.usage, UsageState::Available { .. });
             if p.activity.is_running() || has_usage || (p.installed && WITH_USAGE.contains(&p.id)) {
                 rows.push(row_for(p, now));
             } else if p.installed {
-                idle.push(p);
+                idle.push(*p);
             }
         }
         let idle_group = (!idle.is_empty()).then(|| IdleGroupView {
             ids: idle.iter().map(|p| p.id).collect(),
-            names: idle.iter().map(|p| p.display_name).collect::<Vec<_>>().join(" · "),
+            names: idle.iter().map(|p| p.display_name).collect::<Vec<_>>().join(", "),
         });
+        let active_total: u32 = shown.iter().map(|p| p.activity.active_sessions).sum();
 
-        // The pill shows the preferred provider when it is on this machine, else the first shown.
+        // The pill shows the preferred provider when it is shown, else the first row.
         let preferred = ProviderId::from_key(&settings.primary_provider).unwrap_or(ProviderId::Claude);
-        let primary_id = if rows.iter().any(|r| r.id == preferred) {
-            preferred
-        } else {
-            rows.first().map(|r| r.id).unwrap_or(preferred)
-        };
-        let primary = snapshot.provider(primary_id).or(snapshot.providers.first());
-        let primary_window = primary.and_then(|p| p.usage.primary());
-        let compact = CompactView {
-            provider: primary.map(|p| p.id).unwrap_or(primary_id),
-            active: snapshot.total_active(),
-            percentage: primary_window.map(|w| format_percentage(w.percentage)),
-            fraction: primary_window.map(|w| (w.percentage / 100.0).clamp(0.0, 1.0) as f32),
-            bar_percentage: primary_window.map(|w| w.percentage).unwrap_or(0.0),
+        let primary_row = rows.iter().find(|r| r.id == preferred).or_else(|| rows.first());
+        let compact = match primary_row {
+            Some(r) => CompactView {
+                provider: r.id,
+                active: active_total,
+                percentage: r.ring.as_ref().map(|g| g.label.clone()),
+                fraction: r.ring.as_ref().map(|g| g.fraction),
+                bar_percentage: r.ring.as_ref().map(|g| g.percentage).unwrap_or(0.0),
+                card_title: card_title(r),
+                card_meters: r.meters.clone(),
+                card_line: r
+                    .credits
+                    .as_ref()
+                    .map(|c| format!("{} / {} {}", c.used, c.limit, c.unit))
+                    .or_else(|| r.setup.as_ref().map(|s| s.status.to_owned()))
+                    .or_else(|| r.note.clone()),
+                others: rows
+                    .iter()
+                    .filter(|o| o.id != r.id)
+                    .map(|o| CardRow {
+                        id: o.id,
+                        title: card_title(o),
+                        value: card_value(o),
+                    })
+                    .collect(),
+            },
+            None => CompactView {
+                provider: preferred,
+                active: active_total,
+                percentage: None,
+                fraction: None,
+                bar_percentage: 0.0,
+                card_title: "No agents found".into(),
+                card_meters: Vec::new(),
+                card_line: None,
+                others: Vec::new(),
+            },
         };
 
-        let last_sync = snapshot
-            .providers
+        let last_sync = shown
             .iter()
             .filter_map(|p| match &p.usage {
                 UsageState::Available { .. } => p.last_updated,
                 _ => None,
             })
             .max();
+        let updated = last_sync.map(|t| format_clock(t, utc_offset_secs)[..5].to_owned());
 
-        let mut tooltip = format!("AI Monitor: {} active", snapshot.total_active());
-        for p in snapshot
-            .providers
-            .iter()
-            .filter(|p| p.installed || p.activity.is_running())
-        {
+        let mut tooltip = format!("TG Monitor: {active_total} active");
+        for p in shown.iter().filter(|p| p.installed || p.activity.is_running()) {
             tooltip.push('\n');
             tooltip.push_str(&tooltip_line(p, now));
         }
-        if let Some(t) = last_sync {
-            tooltip.push_str(&format!("\nUsage updated at {}", format_clock(t, utc_offset_secs)));
-        }
-        tooltip.push_str(&format!(
-            "\nAI Monitor itself: {} RAM, {} CPU",
-            format_memory(snapshot.metrics.memory_bytes),
-            format_cpu(snapshot.metrics.cpu_percent)
-        ));
 
         ViewModel {
-            active_total: snapshot.total_active(),
+            active_total,
             rows,
             idle_group,
-            memory: format_memory(snapshot.metrics.memory_bytes),
-            cpu: format_cpu(snapshot.metrics.cpu_percent),
-            updated: last_sync
-                .map(|t| format_clock(t, utc_offset_secs))
-                .unwrap_or_else(|| "—".into()),
+            footer: footer_for(snapshot, settings, updated),
             compact,
             tooltip,
         }
@@ -332,6 +550,24 @@ mod tests {
         }
     }
 
+    fn kiro_credits(now: SystemTime) -> UsageState {
+        UsageState::Available {
+            windows: vec![UsageWindow {
+                label: "Credits",
+                period: UsagePeriod::Monthly,
+                used: Some(650.0),
+                limit: Some(1000.0),
+                percentage: 65.0,
+                resets_at: None,
+                reset_label: Some("01/01".into()),
+                source: UsageSource::KiroCli,
+            }],
+            as_of: now,
+            plan: Some("KIRO PRO".into()),
+            notes: vec![],
+        }
+    }
+
     #[test]
     fn formatting() {
         assert_eq!(format_memory(22 * 1024 * 1024), "22 MB");
@@ -346,10 +582,23 @@ mod tests {
         assert_eq!(format_clock(t, 0), "10:24:12");
         assert_eq!(format_clock(t, 7 * 3600), "17:24:12");
         assert_eq!(format_clock(t, -11 * 3600), "23:24:12");
+        assert_eq!(format_amount(650.0), "650");
+        assert_eq!(format_amount(1000.0), "1,000");
+        assert_eq!(format_amount(1234567.0), "1,234,567");
+        assert_eq!(format_amount(42.5), "42.5");
+        assert_eq!(format_reset_date("01/01"), "Jan 1");
+        assert_eq!(format_reset_date("12/15"), "Dec 15");
+        assert_eq!(format_reset_date("soon"), "soon");
+        let gib = 1024 * 1024 * 1024u64;
+        assert_eq!(format_ram(gib * 112 / 10, gib * 16), "11.2 / 16 GB");
+        assert_eq!(format_ram(gib * 3, gib * 8), "3.0 / 8 GB");
+        assert_eq!(plan_tag("KIRO PRO", "Kiro").as_deref(), Some("PRO"));
+        assert_eq!(plan_tag("KIRO PRO+", "Kiro").as_deref(), Some("PRO+"));
+        assert_eq!(plan_tag("Max", "Claude").as_deref(), Some("MAX"));
     }
 
     #[test]
-    fn mockup_layout_rows_and_idle_group() {
+    fn mockup_rows_ring_meters_credits_and_idle_group() {
         let now = SystemTime::now();
         let snap = Snapshot {
             providers: vec![
@@ -360,25 +609,25 @@ mod tests {
                     UsageState::Available {
                         windows: vec![
                             win("5-hour", UsagePeriod::FiveHours, 68.0, Some(8040), now),
-                            win("Weekly", UsagePeriod::Weekly, 42.0, Some(86400 * 3), now),
+                            win("Weekly", UsagePeriod::Weekly, 42.0, Some(86400 * 3 + 39600), now),
                         ],
                         as_of: now,
                         plan: None,
                         notes: vec![],
                     },
                 ),
-                status(
-                    ProviderId::Kiro,
-                    "Kiro",
-                    1,
-                    UsageState::Unavailable("kiro-cli not found".into()),
-                ),
+                status(ProviderId::Kiro, "Kiro", 1, kiro_credits(now)),
                 status(ProviderId::Codex, "Codex", 0, UsageState::Unavailable("x".into())),
                 status(ProviderId::Gemini, "Gemini CLI", 0, UsageState::Unavailable("x".into())),
             ],
             metrics: SelfMetrics {
                 memory_bytes: 22 * 1024 * 1024,
                 cpu_percent: 0.4,
+            },
+            machine: MachineMetrics {
+                cpu_percent: Some(23.2),
+                memory_used: 12_025_908_428,
+                memory_total: 17_179_869_184,
             },
             taken_at: now,
             scan_duration: Duration::ZERO,
@@ -387,17 +636,70 @@ mod tests {
         assert_eq!(vm.active_total, 3);
         assert_eq!(vm.rows.len(), 2);
         let claude = &vm.rows[0];
-        assert_eq!((claude.headline.as_str(), claude.caption.as_str()), ("68%", "5h limit"));
+        assert_eq!(claude.tag, None, "no plan from the source, no tag");
+        assert_eq!(claude.ring.as_ref().unwrap().label, "68%");
         assert_eq!(claude.status, RowStatus::Running(2));
-        assert_eq!(claude.bars.len(), 2);
-        assert_eq!(claude.bars[1].label, "Weekly usage");
-        assert!(claude.note.as_deref().unwrap().contains("5h resets in 2h 14m"));
+        let labels: Vec<_> = claude
+            .meters
+            .iter()
+            .map(|m| (m.label.as_str(), m.reset.as_str()))
+            .collect();
+        assert_eq!(labels, [("5 hours", "2h 14m"), ("Week", "3d 11h")]);
         let kiro = &vm.rows[1];
-        assert_eq!((kiro.headline.as_str(), kiro.caption.as_str()), ("—", "Unavailable"));
-        assert_eq!(vm.idle_group.as_ref().unwrap().names, "Codex · Gemini CLI");
+        assert_eq!(kiro.tag.as_deref(), Some("PRO"));
+        let c = kiro.credits.as_ref().unwrap();
+        assert_eq!(
+            (c.used.as_str(), c.limit.as_str(), c.reset.as_deref()),
+            ("650", "1,000", Some("Resets Jan 1"))
+        );
+        assert_eq!(vm.idle_group.as_ref().unwrap().names, "Codex, Gemini CLI");
         assert_eq!(vm.compact.percentage.as_deref(), Some("68%"));
-        assert_eq!(vm.memory, "22 MB");
+        assert_eq!(vm.compact.card_title, "Claude · 2 sessions");
+        assert_eq!(vm.compact.others[0].title, "Kiro · 1 session");
+        assert_eq!(vm.compact.others[0].value, "650 / 1,000");
+        let FooterView::Machine {
+            cpu,
+            cpu_fraction,
+            ram,
+            ram_fraction,
+        } = &vm.footer
+        else {
+            panic!("machine footer expected, got {:?}", vm.footer);
+        };
+        assert_eq!((cpu.as_str(), ram.as_str()), ("23%", "11.2 / 16 GB"));
+        assert!((cpu_fraction - 0.232).abs() < 1e-4 && (ram_fraction - 0.7).abs() < 1e-4);
+        let app = ViewModel::build(
+            &snap,
+            &Settings {
+                footer: FooterMode::App,
+                ..Settings::default()
+            },
+            now,
+            0,
+        );
+        assert!(matches!(app.footer, FooterView::App { ref memory, .. } if memory == "22 MB"));
         assert!(vm.tooltip.contains("Claude: 2 sessions; 5-hour 68% (resets in 2h 14m)"));
+    }
+
+    #[test]
+    fn setup_rows_show_the_offer() {
+        let now = SystemTime::now();
+        let mut claude = status(ProviderId::Claude, "Claude", 0, UsageState::Unavailable("n".into()));
+        claude.setup = Some(SetupAction::ConnectClaude);
+        let mut kiro = status(ProviderId::Kiro, "Kiro", 0, UsageState::Unavailable("n".into()));
+        kiro.setup = Some(SetupAction::SignInKiro);
+        let vm = ViewModel::build(&Snapshot::empty(vec![claude, kiro]), &Settings::default(), now, 0);
+        let s = vm.rows[0].setup.as_ref().unwrap();
+        assert_eq!(
+            (s.status, s.button, s.primary),
+            ("Usage not connected", "Connect", true)
+        );
+        let k = vm.rows[1].setup.as_ref().unwrap();
+        assert_eq!(
+            (k.button, k.external, k.hint_code),
+            ("Sign in", true, Some("kiro-cli login"))
+        );
+        assert!(vm.rows.iter().all(|r| r.ring.is_none()), "no usage, no ring");
     }
 
     #[test]
@@ -418,12 +720,12 @@ mod tests {
     }
 
     #[test]
-    fn tools_not_on_this_machine_are_hidden() {
+    fn tools_not_on_this_machine_and_hidden_ones_are_left_out() {
         let now = SystemTime::now();
         let mut kiro = status(ProviderId::Kiro, "Kiro", 0, UsageState::Unavailable("x".into()));
         kiro.installed = false;
-        let mut gemini = status(ProviderId::Gemini, "Gemini CLI", 0, UsageState::Unavailable("x".into()));
-        gemini.installed = false;
+        let mut gemini = status(ProviderId::Gemini, "Gemini CLI", 2, UsageState::Unavailable("x".into()));
+        gemini.installed = true;
         let mut claude = status(ProviderId::Claude, "Claude", 0, UsageState::Unavailable("n".into()));
         claude.setup = Some(SetupAction::ConnectClaude);
         let snap = Snapshot::empty(vec![
@@ -432,10 +734,12 @@ mod tests {
             status(ProviderId::Codex, "Codex", 0, UsageState::Unavailable("x".into())),
             gemini,
         ]);
-        let vm = ViewModel::build(&snap, &Settings::default(), now, 0);
+        let mut settings = Settings::default();
+        settings.gemini.disabled = true;
+        let vm = ViewModel::build(&snap, &settings, now, 0);
         assert_eq!(vm.rows.iter().map(|r| r.id).collect::<Vec<_>>(), [ProviderId::Claude]);
-        assert_eq!(vm.rows[0].setup, Some(SetupAction::ConnectClaude));
         assert_eq!(vm.idle_group.as_ref().unwrap().ids, [ProviderId::Codex]);
+        assert_eq!(vm.active_total, 0, "hidden providers do not count");
     }
 
     #[test]

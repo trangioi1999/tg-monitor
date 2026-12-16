@@ -50,45 +50,56 @@ jobs:
         run: cargo test --release
 
       - name: Build
-        run: cargo build --release --bin ai-monitor
+        run: cargo build --release --bin tg-monitor
 
       - name: Package
         run: |
           mkdir -p dist
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cp target/release/ai-monitor.exe dist/ai-monitor-${{ matrix.label }}.exe
-            echo "BIN=dist/ai-monitor-${{ matrix.label }}.exe" >> "$GITHUB_ENV"
+            cp target/release/tg-monitor.exe dist/tg-monitor-${{ matrix.label }}.exe
+            echo "BIN=dist/tg-monitor-${{ matrix.label }}.exe" >> "$GITHUB_ENV"
           else
-            packaging/macos/bundle.sh target/release/ai-monitor dist/ai-monitor-${{ matrix.label }}.app
-            (cd dist && ditto -c -k --keepParent ai-monitor-${{ matrix.label }}.app ai-monitor-${{ matrix.label }}.app.zip)
-            echo "BIN=dist/ai-monitor-${{ matrix.label }}.app/Contents/MacOS/ai-monitor" >> "$GITHUB_ENV"
+            packaging/macos/bundle.sh target/release/tg-monitor dist/tg-monitor-${{ matrix.label }}.app
+            (cd dist && ditto -c -k --keepParent tg-monitor-${{ matrix.label }}.app tg-monitor-${{ matrix.label }}.app.zip)
+            echo "BIN=dist/tg-monitor-${{ matrix.label }}.app/Contents/MacOS/tg-monitor" >> "$GITHUB_ENV"
           fi
           ls -l dist
-          echo "::notice title=size-${{ matrix.label }}::$(wc -c < target/release/ai-monitor$([ "$RUNNER_OS" = Windows ] && echo .exe)) bytes"
+          echo "::notice title=size-${{ matrix.label }}::$(wc -c < target/release/tg-monitor$([ "$RUNNER_OS" = Windows ] && echo .exe)) bytes"
+
+      # Every screen of the UI, drawn by the app's own renderer with this OS's
+      # fonts. Printed as base64 between markers so it can be read from the job log.
+      - name: UI preview
+        run: |
+          cargo run --release --example render_preview -- preview 2
+          for f in preview/*.png; do
+            echo "PREVIEW-BEGIN ${{ matrix.label }} $(basename "$f")"
+            openssl base64 -in "$f"
+            echo "PREVIEW-END"
+          done
 
       # Smoke test of the Claude statusLine bridge, using a CI-only test payload
       # shaped like Claude Code's documented statusLine JSON. Nothing here ships.
       - name: Statusline bridge
         run: |
-          export AI_MONITOR_DATA_DIR="$RUNNER_TEMP/bench-data"
-          mkdir -p "$AI_MONITOR_DATA_DIR"
+          export TG_MONITOR_DATA_DIR="$RUNNER_TEMP/bench-data"
+          mkdir -p "$TG_MONITOR_DATA_DIR"
           now=$(date +%s)
           printf '{"version":"ci","model":{"display_name":"CI"},"rate_limits":{"five_hour":{"used_percentage":12.5,"resets_at":%d},"seven_day":{"used_percentage":3,"resets_at":%d}}}' \
             $((now + 3600)) $((now + 86400)) | "$BIN" statusline > statusline-out.txt
-          echo "::notice title=statusline-${{ matrix.label }}::$(tr -d '\n' < statusline-out.txt) | $(tr -d '\n' < "$AI_MONITOR_DATA_DIR/claude-usage.json")"
+          echo "::notice title=statusline-${{ matrix.label }}::$(tr -d '\n' < statusline-out.txt) | $(tr -d '\n' < "$TG_MONITOR_DATA_DIR/claude-usage.json")"
 
       - name: Benchmark (expanded)
         timeout-minutes: 3
         run: |
-          export AI_MONITOR_DATA_DIR="$RUNNER_TEMP/bench-data"
+          export TG_MONITOR_DATA_DIR="$RUNNER_TEMP/bench-data"
           "$BIN" --bench 25
           mv bench.json bench-expanded.json
 
       - name: Benchmark (compact)
         timeout-minutes: 3
         run: |
-          export AI_MONITOR_DATA_DIR="$RUNNER_TEMP/bench-data"
-          echo '{"mode":"compact"}' > "$AI_MONITOR_DATA_DIR/settings.json"
+          export TG_MONITOR_DATA_DIR="$RUNNER_TEMP/bench-data"
+          echo '{"mode":"compact"}' > "$TG_MONITOR_DATA_DIR/settings.json"
           "$BIN" --bench 25
           mv bench.json bench-compact.json
 
@@ -99,7 +110,7 @@ jobs:
         timeout-minutes: 5
         run: |
           npm install -g --silent @anthropic-ai/claude-code
-          export AI_MONITOR_DATA_DIR="$RUNNER_TEMP/bench-data"
+          export TG_MONITOR_DATA_DIR="$RUNNER_TEMP/bench-data"
           (sleep 60 | claude mcp serve > /dev/null 2>&1 &)
           sleep 8
           "$BIN" --scan > scan.json
@@ -117,7 +128,7 @@ jobs:
             [ -f "$f" ] || continue
             echo "::notice title=${{ matrix.label }}-$f::$(tr -d '\n' < "$f")"
           done
-          log="$RUNNER_TEMP/bench-data/ai-monitor.log"
+          log="$RUNNER_TEMP/bench-data/tg-monitor.log"
           if [ -f "$log" ]; then
             echo "::notice title=log-${{ matrix.label }}::$(tail -n 15 "$log" | tr '\n' '|' | cut -c1-3500)"
           fi
@@ -125,11 +136,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ai-monitor-${{ matrix.label }}
+          name: tg-monitor-${{ matrix.label }}
           path: |
             dist/*.exe
             dist/*.zip
             bench-*.json
+            preview/*.png
 
   linux-check:
     # Shared code must stay OS-independent: it has to build and pass tests on Linux,

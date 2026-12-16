@@ -11,17 +11,34 @@ use ::windows::Win32::UI::Shell::ShellExecuteW;
 use ::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use ::windows::core::{HSTRING, w};
 
-use crate::ui::text::FontSpec;
+use crate::ui::text::{FontSet, FontSpec};
 
 const RUN_KEY: ::windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-const RUN_VALUE: ::windows::core::PCWSTR = w!("RustAIMonitor");
+const RUN_VALUE: ::windows::core::PCWSTR = w!("TGMonitor");
+/// The Run value of the older AI Monitor build.
+const LEGACY_RUN_VALUE: ::windows::core::PCWSTR = w!("RustAIMonitor");
+/// Data folder name of the older AI Monitor build, next to `data_dir()`.
+pub const LEGACY_DIR_NAME: &str = "RustAIMonitor";
 
-/// `%APPDATA%\RustAIMonitor`
+/// `%APPDATA%\TGMonitor`
 pub fn data_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("RustAIMonitor")
+        .join("TGMonitor")
+}
+
+/// Whole-machine CPU time as (busy, total) in 100 ns units, from `GetSystemTimes`.
+pub fn cpu_times() -> Option<(u64, u64)> {
+    use ::windows::Win32::Foundation::FILETIME;
+    use ::windows::Win32::System::Threading::GetSystemTimes;
+    let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY: three valid out pointers.
+    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;
+    let v = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    // Kernel time includes idle time.
+    let total = v(kernel) + v(user);
+    Some((total.saturating_sub(v(idle)), total))
 }
 
 /// The working set reported by `sysinfo` is what Task Manager shows, so no override is needed.
@@ -29,14 +46,14 @@ pub fn self_memory_bytes() -> Option<u64> {
     None
 }
 
-pub fn is_launch_at_login() -> bool {
+fn run_value_exists(name: ::windows::core::PCWSTR) -> bool {
     let mut size = 0u32;
     // SAFETY: valid constant strings; a size query with no output buffer.
     let r = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             RUN_KEY,
-            RUN_VALUE,
+            name,
             RRF_RT_REG_SZ,
             None,
             None,
@@ -44,6 +61,23 @@ pub fn is_launch_at_login() -> bool {
         )
     };
     r == ERROR_SUCCESS
+}
+
+/// Moves "start with Windows" from the older AI Monitor build to this one.
+pub fn migrate_legacy_autostart() {
+    if run_value_exists(LEGACY_RUN_VALUE) {
+        // SAFETY: valid constant strings.
+        unsafe {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, LEGACY_RUN_VALUE);
+        }
+        if let Err(e) = set_launch_at_login(true) {
+            tracing::warn!("cannot move start with Windows to TG Monitor: {e}");
+        }
+    }
+}
+
+pub fn is_launch_at_login() -> bool {
+    run_value_exists(RUN_VALUE)
 }
 
 pub fn set_launch_at_login(enabled: bool) -> std::io::Result<()> {
@@ -97,13 +131,15 @@ pub fn utc_offset_secs() -> i32 {
     -(tzi.Bias + extra) * 60
 }
 
-pub fn font_specs() -> (Vec<FontSpec>, Vec<FontSpec>) {
+pub fn font_specs() -> FontSet {
     let fonts = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()) + r"\Fonts\";
     let f = |name: &str| FontSpec::new(format!("{fonts}{name}"), 0, None);
-    (
-        vec![f("segoeui.ttf"), f("arial.ttf")],
-        vec![f("seguisb.ttf"), f("segoeuib.ttf"), f("arialbd.ttf")],
-    )
+    FontSet {
+        regular: vec![f("segoeui.ttf"), f("arial.ttf")],
+        semibold: vec![f("seguisb.ttf"), f("segoeuib.ttf"), f("arialbd.ttf")],
+        bold: vec![f("segoeuib.ttf"), f("arialbd.ttf")],
+        mono: vec![f("CascadiaMono.ttf"), f("consola.ttf"), f("cour.ttf")],
+    }
 }
 
 /// A Yes/No question. Returns true for Yes.

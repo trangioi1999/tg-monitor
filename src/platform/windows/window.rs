@@ -7,16 +7,12 @@
 
 use std::ffi::c_void;
 
-use ::windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, SIZE, WPARAM};
+use ::windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
 use ::windows::Win32::Graphics::Gdi::*;
-use ::windows::Win32::UI::Controls::{
-    ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS,
-    TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
-};
 use ::windows::Win32::UI::WindowsAndMessaging::*;
-use ::windows::core::PWSTR;
 use tiny_skia::Pixmap;
 use tray_icon::menu::{ContextMenu, Menu};
+use winit::dpi::PhysicalPosition;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes};
 
@@ -81,22 +77,21 @@ impl Drop for Dib {
     }
 }
 
+/// `UpdateLayeredWindow` sets the window size from the bitmap.
+pub const RESIZE_BY_PRESENT: bool = true;
+
 pub struct Presenter {
     dib: Option<Dib>,
-    tooltip: Option<HWND>,
-    tip_text: Vec<u16>,
 }
 
 impl Presenter {
     pub fn new() -> Presenter {
-        Presenter {
-            dib: None,
-            tooltip: None,
-            tip_text: Vec::new(),
-        }
+        Presenter { dib: None }
     }
 
-    pub fn present(&mut self, window: &Window, pm: &Pixmap) {
+    /// Shows the pixmap. The window takes the pixmap's size, and moves to `pos`
+    /// (top-left, physical) in the same update when given, so nothing flickers.
+    pub fn present(&mut self, window: &Window, pm: &Pixmap, pos: Option<PhysicalPosition<i32>>) {
         let Some(hwnd) = hwnd(window) else { return };
         let (w, h) = (pm.width() as i32, pm.height() as i32);
         // SAFETY: hwnd is a live window owned by winit. The DIB buffer is w*h*4 bytes.
@@ -124,6 +119,7 @@ impl Presenter {
             let screen = GetDC(None);
             let size = SIZE { cx: w, cy: h };
             let src = POINT { x: 0, y: 0 };
+            let dst_pos = pos.map(|p| POINT { x: p.x, y: p.y });
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
@@ -133,7 +129,7 @@ impl Presenter {
             if let Err(e) = UpdateLayeredWindow(
                 hwnd,
                 Some(screen),
-                None,
+                dst_pos.as_ref().map(|p| p as *const POINT),
                 Some(&size),
                 Some(dib.dc),
                 Some(&src),
@@ -146,68 +142,11 @@ impl Presenter {
             ReleaseDC(None, screen);
         }
     }
-
-    /// A native tooltip for the whole widget (multi-line provider summary).
-    pub fn set_tooltip(&mut self, window: &Window, text: &str) {
-        let Some(owner) = hwnd(window) else { return };
-        self.tip_text = text.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: owner is live. `tip_text` outlives the SendMessage calls, which copy it.
-        unsafe {
-            let created = self.tooltip.is_none();
-            if created {
-                let icc = INITCOMMONCONTROLSEX {
-                    dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-                    dwICC: ICC_WIN95_CLASSES,
-                };
-                let _ = InitCommonControlsEx(&icc);
-                let Ok(tip) = CreateWindowExW(
-                    WS_EX_TOPMOST,
-                    TOOLTIPS_CLASSW,
-                    None,
-                    WINDOW_STYLE(WS_POPUP.0 | TTS_ALWAYSTIP | TTS_NOPREFIX),
-                    CW_USEDEFAULT,
-                    CW_USEDEFAULT,
-                    CW_USEDEFAULT,
-                    CW_USEDEFAULT,
-                    Some(owner),
-                    None,
-                    None,
-                    None,
-                ) else {
-                    return;
-                };
-                SendMessageW(tip, TTM_SETMAXTIPWIDTH, Some(WPARAM(0)), Some(LPARAM(420)));
-                self.tooltip = Some(tip);
-            }
-            let Some(tip) = self.tooltip else { return };
-            let info = TTTOOLINFOW {
-                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
-                hwnd: owner,
-                uId: owner.0 as usize,
-                lpszText: PWSTR(self.tip_text.as_mut_ptr()),
-                ..Default::default()
-            };
-            let msg = if created { TTM_ADDTOOLW } else { TTM_UPDATETIPTEXTW };
-            SendMessageW(tip, msg, Some(WPARAM(0)), Some(LPARAM(&info as *const _ as isize)));
-        }
-    }
 }
 
 impl Default for Presenter {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Drop for Presenter {
-    fn drop(&mut self) {
-        if let Some(tip) = self.tooltip.take() {
-            // SAFETY: we created this window.
-            unsafe {
-                let _ = DestroyWindow(tip);
-            }
-        }
     }
 }
 

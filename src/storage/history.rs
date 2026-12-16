@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn records_and_counts() {
-        let path = std::env::temp_dir().join(format!("ai-monitor-history-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("tg-monitor-history-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut h = History::open(&path);
         assert!(h.is_enabled());

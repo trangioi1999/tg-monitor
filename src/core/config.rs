@@ -19,6 +19,40 @@ impl WindowMode {
     }
 }
 
+/// Widget size choices: label and multiplier on top of the display scale.
+pub const SIZES: [(&str, f32); 3] = [("Small", 0.85), ("Normal", 1.0), ("Large", 1.2)];
+
+/// Index into `SIZES` of the closest choice to `scale`.
+pub fn size_index(scale: f32) -> usize {
+    SIZES
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1.1 - scale).abs().total_cmp(&(b.1.1 - scale).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(1)
+}
+
+/// Light or dark look. `Auto` follows the operating system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePref {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+}
+
+/// What the widget's bottom bar shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FooterMode {
+    /// The whole machine's CPU and RAM.
+    #[default]
+    Machine,
+    /// TG Monitor's own memory and CPU.
+    App,
+}
+
 /// Saved top-left window position in physical pixels of the virtual desktop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedPosition {
@@ -47,6 +81,8 @@ pub struct Settings {
     pub click_through: bool,
     pub visible: bool,
     pub launch_at_login: bool,
+    pub theme: ThemePref,
+    pub footer: FooterMode,
     /// Widget size multiplier on top of the display scale (the "resize" control).
     pub ui_scale: f32,
     /// Seconds between process scans (clamped to 1–60).
@@ -72,6 +108,8 @@ impl Default for Settings {
             click_through: false,
             visible: true,
             launch_at_login: false,
+            theme: ThemePref::Auto,
+            footer: FooterMode::Machine,
             ui_scale: 1.0,
             process_scan_secs: 3,
             usage_refresh_secs: 300,
@@ -99,6 +137,16 @@ impl Settings {
             self.primary_provider = "claude".into();
         }
         self
+    }
+
+    pub fn provider_mut(&mut self, id: crate::core::state::ProviderId) -> &mut ProviderSettings {
+        use crate::core::state::ProviderId::*;
+        match id {
+            Claude => &mut self.claude,
+            Kiro => &mut self.kiro,
+            Codex => &mut self.codex,
+            Gemini => &mut self.gemini,
+        }
     }
 
     pub fn provider(&self, id: crate::core::state::ProviderId) -> &ProviderSettings {

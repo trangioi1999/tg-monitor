@@ -2,16 +2,43 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::ui::text::FontSpec;
+use crate::ui::text::{FontSet, FontSpec};
 
-const AGENT_LABEL: &str = "com.rustaimonitor.widget";
+const AGENT_LABEL: &str = "com.tgmonitor.widget";
+/// Launch agent label of the older AI Monitor build.
+const LEGACY_AGENT_LABEL: &str = "com.rustaimonitor.widget";
+/// Data folder name of the older AI Monitor build, next to `data_dir()`.
+pub const LEGACY_DIR_NAME: &str = "RustAIMonitor";
 
-/// `~/Library/Application Support/RustAIMonitor`
+/// `~/Library/Application Support/TGMonitor`
 pub fn data_dir() -> PathBuf {
     super::super::home_dir()
         .map(|h| h.join("Library/Application Support"))
         .unwrap_or_else(std::env::temp_dir)
-        .join("RustAIMonitor")
+        .join("TGMonitor")
+}
+
+/// Whole-machine CPU ticks as (busy, total), from `host_statistics(HOST_CPU_LOAD_INFO)`.
+#[allow(deprecated)]
+pub fn cpu_times() -> Option<(u64, u64)> {
+    let mut info: libc::host_cpu_load_info = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
+    // SAFETY: `info` is a host_cpu_load_info buffer of `count` integers.
+    let r = unsafe {
+        libc::host_statistics(
+            libc::mach_host_self(),
+            libc::HOST_CPU_LOAD_INFO,
+            (&mut info as *mut libc::host_cpu_load_info).cast(),
+            &mut count,
+        )
+    };
+    if r != 0 {
+        return None;
+    }
+    // user, system, idle, nice
+    let t = info.cpu_ticks.map(u64::from);
+    let total: u64 = t.iter().sum();
+    Some((total - t[2], total))
 }
 
 /// Physical footprint, the "Memory" figure Activity Monitor shows. RSS also
@@ -29,8 +56,22 @@ pub fn self_memory_bytes() -> Option<u64> {
     (r == 0).then_some(info.ri_phys_footprint)
 }
 
+fn agent_plist_for(label: &str) -> Option<PathBuf> {
+    super::super::home_dir().map(|h| h.join("Library/LaunchAgents").join(format!("{label}.plist")))
+}
+
 fn agent_plist() -> Option<PathBuf> {
-    super::super::home_dir().map(|h| h.join("Library/LaunchAgents").join(format!("{AGENT_LABEL}.plist")))
+    agent_plist_for(AGENT_LABEL)
+}
+
+/// Moves "launch at login" from the older AI Monitor build to this one.
+pub fn migrate_legacy_autostart() {
+    if let Some(old) = agent_plist_for(LEGACY_AGENT_LABEL).filter(|p| p.exists()) {
+        let _ = std::fs::remove_file(old);
+        if let Err(e) = set_launch_at_login(true) {
+            tracing::warn!("cannot move launch at login to TG Monitor: {e}");
+        }
+    }
 }
 
 pub fn is_launch_at_login() -> bool {
@@ -87,24 +128,33 @@ pub fn utc_offset_secs() -> i32 {
     }
 }
 
-pub fn font_specs() -> (Vec<FontSpec>, Vec<FontSpec>) {
-    // SF Pro is a variable font: one mapping serves both weights.
+pub fn font_specs() -> FontSet {
+    // SF Pro is a variable font: one mapping serves every weight.
     let sf = "/System/Library/Fonts/SFNS.ttf";
     let helvetica = "/System/Library/Fonts/HelveticaNeue.ttc";
     let arial = "/System/Library/Fonts/Supplemental/Arial.ttf";
     let arial_bold = "/System/Library/Fonts/Supplemental/Arial Bold.ttf";
-    (
-        vec![
+    FontSet {
+        regular: vec![
             FontSpec::new(sf, 0, Some(400.0)),
             FontSpec::new(helvetica, 0, None),
             FontSpec::new(arial, 0, None),
         ],
-        vec![
+        semibold: vec![
             FontSpec::new(sf, 0, Some(600.0)),
             FontSpec::new(helvetica, 1, None),
             FontSpec::new(arial_bold, 0, None),
         ],
-    )
+        bold: vec![
+            FontSpec::new(sf, 0, Some(700.0)),
+            FontSpec::new(helvetica, 1, None),
+            FontSpec::new(arial_bold, 0, None),
+        ],
+        mono: vec![
+            FontSpec::new("/System/Library/Fonts/SFNSMono.ttf", 0, Some(400.0)),
+            FontSpec::new("/System/Library/Fonts/Menlo.ttc", 0, None),
+        ],
+    }
 }
 
 fn show_alert(title: &str, message: &str, buttons: &[&str]) -> bool {

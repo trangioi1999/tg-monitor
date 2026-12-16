@@ -1,4 +1,4 @@
-//! Rust AI Monitor: a lightweight native desktop widget for AI coding agents.
+//! TG Monitor: a lightweight native desktop widget for AI coding agents.
 //!
 //! The shared modules (`core`, `monitor`, `providers`, `storage`, `ui`, `app`) use no
 //! OS APIs. Everything OS-specific lives in `platform`, chosen at compile time.

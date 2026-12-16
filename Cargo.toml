@@ -1,17 +1,17 @@
 [package]
-name = "rust-ai-monitor"
-version = "0.2.0"
+name = "tg-monitor"
+version = "0.3.0"
 edition = "2024"
 description = "Lightweight native desktop widget that monitors AI coding agents and their usage"
 license = "MIT"
-default-run = "ai-monitor"
+default-run = "tg-monitor"
 
 [[bin]]
-name = "ai-monitor"
+name = "tg-monitor"
 path = "src/main.rs"
 
 [lib]
-name = "ai_monitor"
+name = "tg_monitor"
 path = "src/lib.rs"
 
 [features]

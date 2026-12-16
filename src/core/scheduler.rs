@@ -69,11 +69,10 @@ impl Drop for Worker {
     }
 }
 
-pub fn initial_statuses(settings: &Settings) -> Vec<ProviderStatus> {
+pub fn initial_statuses(_settings: &Settings) -> Vec<ProviderStatus> {
     registry()
         .iter()
         .map(|p| p.descriptor())
-        .filter(|d| !settings.provider(d.id).disabled)
         .map(|d| ProviderStatus {
             id: d.id,
             display_name: d.display_name,
@@ -94,6 +93,7 @@ struct Monitor {
     statuses: Vec<ProviderStatus>,
     history: History,
     metrics: super::state::SelfMetrics,
+    machine: super::state::MachineMetrics,
     next_scan: Instant,
     next_install_check: Instant,
 }
@@ -129,6 +129,7 @@ impl Monitor {
             statuses,
             history,
             metrics: Default::default(),
+            machine: Default::default(),
             next_scan: Instant::now(),
             next_install_check: Instant::now(),
         }
@@ -152,6 +153,7 @@ impl Monitor {
             status.activity.active_sessions = table.count_sessions(|p| d.rules.matches(p, extra), Some(me));
         }
         self.metrics = scanner.self_metrics();
+        self.machine = scanner.machine_metrics();
     }
 
     fn poll_usage(&mut self) {
@@ -183,13 +185,11 @@ impl Monitor {
 
     fn snapshot(&self, scan_duration: Duration) -> Snapshot {
         Snapshot {
-            providers: self
-                .statuses
-                .iter()
-                .filter(|s| !self.settings.provider(s.id).disabled)
-                .cloned()
-                .collect(),
+            // Hidden providers are published too: the Settings window lists them.
+            // The widget's view model leaves them out.
+            providers: self.statuses.clone(),
             metrics: self.metrics,
+            machine: self.machine,
             taken_at: SystemTime::now(),
             scan_duration,
         }
@@ -227,6 +227,7 @@ fn run<S: SnapshotSink>(settings: Settings, data_dir: PathBuf, sink: S, rx: Rece
         let changed = last.as_ref().is_none_or(|l| {
             l.providers != snap.providers
                 || l.metrics != snap.metrics
+                || l.machine != snap.machine
                 || minute_of(l.taken_at) != minute_of(snap.taken_at)
         });
         if changed {
@@ -263,7 +264,7 @@ fn run<S: SnapshotSink>(settings: Settings, data_dir: PathBuf, sink: S, rx: Rece
 }
 
 /// One process scan, as JSON: sessions per provider and the matched processes
-/// (pid, parent, name, executable path, script path). Used by `ai-monitor --scan`
+/// (pid, parent, name, executable path, script path). Used by `tg-monitor --scan`
 /// to check detection rules on a machine. Command-line arguments are not included.
 pub fn scan_report(settings: &Settings) -> serde_json::Value {
     let Some(mut scanner) = ProcessScanner::new() else {
@@ -307,7 +308,7 @@ mod tests {
 
     #[test]
     fn worker_publishes_and_shuts_down_promptly() {
-        let dir = std::env::temp_dir().join(format!("ai-monitor-worker-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tg-monitor-worker-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let got = Arc::new(Mutex::new(Vec::new()));
         let settings = Settings {
@@ -336,9 +337,11 @@ mod tests {
         );
 
         let snap = got.lock().unwrap().last().unwrap().clone();
-        assert!(
-            snap.provider(crate::core::state::ProviderId::Gemini).is_none(),
-            "disabled providers are hidden"
+        let gemini = snap.provider(crate::core::state::ProviderId::Gemini).unwrap();
+        assert_eq!(
+            gemini.usage,
+            UsageState::NotChecked,
+            "a hidden provider is listed for Settings but not polled"
         );
         let claude = snap.provider(crate::core::state::ProviderId::Claude).unwrap();
         assert!(

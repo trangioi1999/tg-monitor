@@ -1,4 +1,4 @@
-# Rust AI Monitor: Architecture and Plan
+# TG Monitor: Architecture and Plan
 
 A lightweight native desktop widget that monitors AI coding agents (Claude Code,
 Kiro CLI, Codex CLI, Gemini CLI), their account usage, and its own resource use.
@@ -6,9 +6,9 @@ Kiro CLI, Codex CLI, Gemini CLI), their account usage, and its own resource use.
 
 | Target | Artifact |
 |---|---|
-| Windows 10/11 x64 | `ai-monitor-windows-x64.exe` |
-| macOS Apple silicon | `ai-monitor-macos-arm64.app` |
-| macOS Intel | `ai-monitor-macos-x64.app` |
+| Windows 10/11 x64 | `tg-monitor-windows-x64.exe` |
+| macOS Apple silicon | `tg-monitor-macos-arm64.app` |
+| macOS Intel | `tg-monitor-macos-x64.app` |
 
 ## 1. Stack validation (done before any app code)
 
@@ -91,7 +91,7 @@ from RSS. The probe also keeps an extra backdrop window open.
   `resets_at` (Unix seconds). `spend_limit` adds `used_usd`, `limit_usd`, and
   `period`. The data is present only for Pro/Max/Ultra (or a gateway spend
   limit) after the first API response, and each window can be absent.
-- **Plan:** `ai-monitor statusline` sub-command. The user opts in by setting it
+- **Plan:** `tg-monitor statusline` sub-command. The user opts in by setting it
   as `statusLine.command`. We never edit `~/.claude/settings.json`. It can
   chain the user's previous statusline command. It writes the
   `rate_limits` block and a timestamp atomically to the app data dir. The
@@ -169,7 +169,7 @@ separate fields. One is never derived from the other.
 
 ## 4. UI (per the macOS and Windows mockups)
 
-- **Expanded:** header (logo, "AI Monitor", active count, settings, minimize,
+- **Expanded:** header (logo, "TG Monitor", active count, settings, minimize,
   close). Claude row: status, sessions, headline % ("5h limit"), plus *5-hour*
   and *Weekly* bars with reset countdowns. Kiro row: status, credits % and a
   bar. Idle providers fold into one row ("Codex · Gemini CLI · Idle" chip).
@@ -189,7 +189,7 @@ separate fields. One is never derived from the other.
 | Tray | notification area icon + menu | `NSStatusItem` menu bar extra |
 | DPI | per-monitor v2, `WM_DPICHANGED` | `backingScaleFactor`, display changes |
 | Autostart | `HKCU\…\Run` value | LaunchAgent plist (`~/Library/LaunchAgents/com.rustaimonitor.widget.plist`); `SMAppService` needs a Developer ID build |
-| Config | `%APPDATA%\RustAIMonitor\` | `~/Library/Application Support/RustAIMonitor/` |
+| Config | `%APPDATA%\TGMonitor\` | `~/Library/Application Support/TGMonitor/` |
 | Click-through | winit cursor hit-test off (`WS_EX_TRANSPARENT`) | winit cursor hit-test off (`ignoresMouseEvents`) |
 
 ## 5. Distribution
@@ -197,7 +197,7 @@ separate fields. One is never derived from the other.
 - **Windows:** a single static-CRT exe (`x86_64-pc-windows-msvc`) with an embedded
   manifest (per-monitor DPI, Common Controls v6). Unsigned builds trigger
   SmartScreen. Authenticode signing is optional.
-- **macOS:** one `.app` per arch (`Contents/MacOS/ai-monitor`, `Info.plist` with
+- **macOS:** one `.app` per arch (`Contents/MacOS/tg-monitor`, `Info.plist` with
   `LSUIElement=true`). A universal binary through `lipo` is also possible.
   Gatekeeper requirements:
   - arm64 binaries must be at least **ad-hoc signed**. The Rust linker does this
