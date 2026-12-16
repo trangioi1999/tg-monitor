@@ -1846,7 +1846,7 @@ dependencies = [
 
 [[package]]
 name = "rust-ai-monitor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "embed-manifest",
