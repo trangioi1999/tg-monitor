@@ -16,6 +16,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 pub const USAGE_FILE: &str = "claude-usage.json";
+/// Written on every bridge run, with or without rate limits: when it ran, and
+/// whether Claude Code sent limits. Lets the app tell "never ran" (the command
+/// does not start) from "ran, but this sign-in has no plan limits".
+pub const SEEN_FILE: &str = "claude-statusline-seen.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SeenRecord {
+    pub at: i64,
+    pub version: Option<String>,
+    pub rate_limits: bool,
+}
 /// Upper bound for the stdin payload. The real payload is a few KB.
 const MAX_INPUT: u64 = 1 << 20;
 
@@ -128,6 +139,14 @@ pub fn run(data_dir: &Path, args: &[String]) -> i32 {
         return 1;
     }
     let input: StatusLineInput = serde_json::from_slice(&raw).unwrap_or_default();
+    let seen = SeenRecord {
+        at: now_secs(),
+        version: input.version.clone(),
+        rate_limits: input.rate_limits.as_ref().is_some_and(|l| !l.is_empty()),
+    };
+    if let Ok(json) = serde_json::to_vec(&seen) {
+        let _ = crate::storage::settings::write_atomic(&data_dir.join(SEEN_FILE), &json);
+    }
     if let Some(record) = record_from_input(&input, now_secs())
         && let Ok(json) = serde_json::to_vec(&record)
     {

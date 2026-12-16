@@ -88,6 +88,28 @@ jobs:
             $((now + 3600)) $((now + 86400)) | "$BIN" statusline > statusline-out.txt
           echo "::notice title=statusline-${{ matrix.label }}::$(tr -d '\n' < statusline-out.txt) | $(tr -d '\n' < "$TG_MONITOR_DATA_DIR/claude-usage.json")"
 
+      # Claude Code on Windows runs the status line through Git Bash, or through
+      # PowerShell when Git Bash is absent. Run the bridge command the way Connect
+      # writes it (bare path with /) through PowerShell, and check it wrote both
+      # the usage file and the heartbeat.
+      - name: Statusline bridge through PowerShell
+        if: runner.os == 'Windows'
+        run: |
+          export TG_MONITOR_DATA_DIR="$RUNNER_TEMP/ps-data"
+          mkdir -p "$TG_MONITOR_DATA_DIR"
+          cmd="$(cygpath -m "$PWD/$BIN") statusline"
+          now=$(date +%s)
+          printf '{"version":"ci","rate_limits":{"five_hour":{"used_percentage":40,"resets_at":%d}}}' $((now + 3600)) \
+            | powershell -NoProfile -Command "$cmd" > ps-out.txt
+          cat ps-out.txt
+          grep -q '"used_percentage":40' "$TG_MONITOR_DATA_DIR/claude-usage.json"
+          grep -q '"rate_limits":true' "$TG_MONITOR_DATA_DIR/claude-statusline-seen.json"
+          # For the record: the quoted form older builds wrote is only a string in PowerShell.
+          rm -f "$TG_MONITOR_DATA_DIR"/*.json
+          printf '{"version":"ci"}' | powershell -NoProfile -Command "\"$(cygpath -m "$PWD/$BIN")\" statusline" > /dev/null || true
+          if [ -f "$TG_MONITOR_DATA_DIR/claude-statusline-seen.json" ]; then q=ran; else q="did not run"; fi
+          echo "::notice title=powershell-bridge::bare path ran; quoted path $q"
+
       - name: Benchmark (expanded)
         timeout-minutes: 3
         run: |
@@ -102,6 +124,27 @@ jobs:
           echo '{"mode":"compact"}' > "$TG_MONITOR_DATA_DIR/settings.json"
           "$BIN" --bench 25
           mv bench.json bench-compact.json
+
+      # Clicks through compact, expanded, sizes, Settings and the menu on the real
+      # desktop, checking each window has its frame's size. On Windows each step
+      # is captured from the screen and printed as base64 BMP.
+      - name: UI walk (real windows)
+        timeout-minutes: 3
+        run: |
+          export TG_MONITOR_DATA_DIR="$RUNNER_TEMP/walk-data"
+          mkdir -p "$TG_MONITOR_DATA_DIR"
+          TG_MONITOR_BENCH_WALK=1 "$BIN" --bench 20 | grep '^WALK ' | tee walk.txt
+          mv bench.json bench-walk.json
+          for f in walk-*.bmp; do
+            [ -f "$f" ] || continue
+            echo "WALKSHOT-BEGIN ${{ matrix.label }} $f"
+            openssl base64 -in "$f"
+            echo "WALKSHOT-END"
+          done
+          if grep -q '"ok":false' walk.txt; then
+            echo "::error title=walk-${{ matrix.label }}::a window did not match its frame size"
+            exit 1
+          fi
 
       # A real Claude Code process (npm package) must be counted as one session, with
       # its child processes not double-counted. `claude mcp serve` stays alive waiting

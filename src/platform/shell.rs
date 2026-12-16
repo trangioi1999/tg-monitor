@@ -79,6 +79,9 @@ struct Surface {
     presenter: window::Presenter,
     controller: Controller,
     scene: Option<Scene>,
+    /// Last time a Resized that did not match the frame was corrected, so a
+    /// size the system refuses cannot start a present loop.
+    size_fixed_at: Option<Instant>,
 }
 
 /// An entry of a native dropdown (Settings selects).
@@ -100,7 +103,30 @@ struct Bench {
     until: Instant,
     cpu_samples: Vec<f32>,
     presents_at_warmup: Option<u64>,
+    walk: Option<Walk>,
 }
+
+/// `--bench` with `TG_MONITOR_BENCH_WALK=1`: steps through the window states a
+/// user reaches by clicking, and records whether every window has the size of
+/// its frame. On Windows each step is also captured from the real screen.
+struct Walk {
+    step: usize,
+    next_at: Instant,
+    results: Vec<serde_json::Value>,
+}
+
+const WALK_STEPS: &[&str] = &[
+    "start",
+    "compact",
+    "expanded",
+    "large",
+    "small",
+    "settings",
+    "settings-agents",
+    "menu",
+    "done",
+];
+const WALK_GAP: Duration = Duration::from_millis(1500);
 
 struct Shell {
     data_dir: PathBuf,
@@ -222,6 +248,11 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
             until: now + Duration::from_secs(s.max(1)),
             cpu_samples: Vec::new(),
             presents_at_warmup: None,
+            walk: std::env::var_os("TG_MONITOR_BENCH_WALK").map(|_| Walk {
+                step: 0,
+                next_at: now + Duration::from_secs(3),
+                results: Vec::new(),
+            }),
         }),
     };
     tracing::info!("starting; data dir {}", shell.data_dir.display());
@@ -781,6 +812,7 @@ impl Shell {
             presenter: window::Presenter::new(),
             controller: Controller::new(draggable),
             scene: None,
+            size_fixed_at: None,
         })
     }
 
@@ -1179,9 +1211,98 @@ impl Shell {
         }
     }
 
+    /// One step of the bench UI walk: records the windows as the previous step
+    /// left them, then takes the next step.
+    fn walk_tick(&mut self, el: &ActiveEventLoop, now: Instant) {
+        let Some(walk) = self.bench.as_ref().and_then(|b| b.walk.as_ref()) else {
+            return;
+        };
+        if now < walk.next_at || walk.step >= WALK_STEPS.len() {
+            return;
+        }
+        let step = walk.step;
+        let label = WALK_STEPS[step];
+        let mut windows = Vec::new();
+        let mut area: Option<(i32, i32, i32, i32)> = None;
+        for kind in [Kind::Widget, Kind::Menu, Kind::Settings] {
+            let scale = self.scale(kind);
+            let Some(s) = self.surface(kind) else { continue };
+            let Some(scene) = &s.scene else { continue };
+            let frame = pixel_size(scene, scale);
+            let outer = s.window.outer_size();
+            let pos = s.window.outer_position().unwrap_or_default();
+            let ok = outer == PhysicalSize::new(frame.0, frame.1);
+            if !ok {
+                tracing::warn!(
+                    "walk {label}: {kind:?} window {}x{} but frame {}x{}",
+                    outer.width,
+                    outer.height,
+                    frame.0,
+                    frame.1
+                );
+            }
+            let (x0, y0, x1, y1) = (
+                pos.x,
+                pos.y,
+                pos.x + outer.width.max(frame.0) as i32,
+                pos.y + outer.height.max(frame.1) as i32,
+            );
+            area = Some(match area {
+                None => (x0, y0, x1, y1),
+                Some(a) => (a.0.min(x0), a.1.min(y0), a.2.max(x1), a.3.max(y1)),
+            });
+            let inner = s.window.inner_size();
+            windows.push(serde_json::json!({
+                "kind": format!("{kind:?}"),
+                "frame": [frame.0, frame.1],
+                "outer": [outer.width, outer.height],
+                "inner": [inner.width, inner.height],
+                "pos": [pos.x, pos.y],
+                "ok": ok,
+            }));
+        }
+        #[cfg(target_os = "windows")]
+        if let Some((x0, y0, x1, y1)) = area {
+            let m = 16;
+            let path = std::path::PathBuf::from(format!("walk-{step:02}-{label}.bmp"));
+            if let Err(e) = window::capture_screen(x0 - m, y0 - m, x1 - x0 + 2 * m, y1 - y0 + 2 * m, &path) {
+                tracing::warn!("walk capture: {e}");
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = area;
+        let record =
+            serde_json::json!({ "step": label, "mode": format!("{:?}", self.wstate.mode), "windows": windows });
+        println!("WALK {record}");
+        // The next step.
+        match WALK_STEPS.get(step + 1).copied() {
+            Some("compact") => self.set_mode(WindowMode::Compact),
+            Some("expanded") => self.set_mode(WindowMode::Expanded),
+            Some("large") => self.set_size(1.25),
+            Some("small") => self.set_size(1.0),
+            Some("settings") => self.open_settings(el),
+            Some("settings-agents") => {
+                self.tab = SettingsTab::Agents;
+                self.redraw(Kind::Settings);
+            }
+            Some("menu") => {
+                self.close_settings();
+                self.open_menu(el, false);
+            }
+            Some("done") => self.close_menu(),
+            _ => {}
+        }
+        if let Some(w) = self.bench.as_mut().and_then(|b| b.walk.as_mut()) {
+            w.results.push(record);
+            w.step += 1;
+            w.next_at = now + WALK_GAP;
+        }
+    }
+
     fn bench_tick(&mut self, el: &ActiveEventLoop) {
-        let Some(b) = self.bench.as_mut() else { return };
         let now = Instant::now();
+        self.walk_tick(el, now);
+        let Some(b) = self.bench.as_mut() else { return };
         if b.presents_at_warmup.is_none() && now >= b.started + BENCH_WARMUP {
             b.presents_at_warmup = Some(self.presents);
         }
@@ -1243,6 +1364,7 @@ impl Shell {
             "machine_memory_used": self.snapshot.machine.memory_used,
             "sessions": sessions,
             "usage": usage,
+            "walk": b.walk.as_ref().map(|w| serde_json::Value::Array(w.results.clone())),
         });
         println!("BENCH_RESULT {report}");
         let _ = std::fs::write("bench.json", serde_json::to_string_pretty(&report).unwrap_or_default());
@@ -1293,6 +1415,27 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => self.redraw(kind),
+            // Something else (a late async resize from winit, a DPI change) gave the
+            // window a size other than the frame's: present again so they match.
+            WindowEvent::Resized(_) if window::RESIZE_BY_PRESENT => {
+                let scale = self.scale(kind);
+                if let Some(s) = self.surface_mut(kind)
+                    && let Some(scene) = &s.scene
+                    && s.size_fixed_at.is_none_or(|t| t.elapsed() > Duration::from_millis(250))
+                {
+                    let (w, h) = pixel_size(scene, scale);
+                    let now = s.window.outer_size();
+                    if now != PhysicalSize::new(w, h) {
+                        s.size_fixed_at = Some(Instant::now());
+                        tracing::info!(
+                            "{kind:?} window is {}x{}, frame is {w}x{h}: presenting again",
+                            now.width,
+                            now.height
+                        );
+                        self.redraw(kind);
+                    }
+                }
+            }
             WindowEvent::CloseRequested => match kind {
                 Kind::Widget => self.set_visible(false),
                 Kind::Menu => self.close_menu(),
@@ -1363,6 +1506,11 @@ impl ApplicationHandler<UserEvent> for Shell {
         at(self.save_at);
         at(self.card_due);
         at(refresh_wake);
+        if let Some(w) = self.bench.as_ref().and_then(|b| b.walk.as_ref())
+            && w.step < WALK_STEPS.len()
+        {
+            at(Some(w.next_at));
+        }
         if let Some(b) = &self.bench {
             at(Some(if b.presents_at_warmup.is_none() {
                 b.started + BENCH_WARMUP

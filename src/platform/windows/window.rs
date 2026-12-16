@@ -77,7 +77,7 @@ impl Drop for Dib {
     }
 }
 
-/// `UpdateLayeredWindow` sets the window size from the bitmap.
+/// `present` sets the window size itself, synchronously, before each update.
 pub const RESIZE_BY_PRESENT: bool = true;
 
 pub struct Presenter {
@@ -116,6 +116,23 @@ impl Presenter {
                 d[2] = s[0];
                 d[3] = s[3];
             }
+            // Size (and move) the window synchronously first. UpdateLayeredWindow
+            // alone does not reliably resize: winit applies its own sizes with
+            // SWP_ASYNCWINDOWPOS (at creation, on DPI changes), and a stale one
+            // landing later left the window smaller than the bitmap, which clipped
+            // the panel. The shell also re-presents on any Resized that does not
+            // match (see `Shell::window_event`).
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+            let (x, y) = match pos {
+                Some(p) => (p.x, p.y),
+                None => {
+                    flags |= SWP_NOMOVE;
+                    (0, 0)
+                }
+            };
+            if let Err(e) = SetWindowPos(hwnd, None, x, y, w, h, flags) {
+                tracing::warn!("SetWindowPos {w}x{h} failed: {e}");
+            }
             let screen = GetDC(None);
             let size = SIZE { cx: w, cy: h };
             let src = POINT { x: 0, y: 0 };
@@ -140,6 +157,14 @@ impl Presenter {
                 tracing::warn!("UpdateLayeredWindow failed: {e}");
             }
             ReleaseDC(None, screen);
+            let mut r = ::windows::Win32::Foundation::RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() && (r.right - r.left != w || r.bottom - r.top != h) {
+                tracing::warn!(
+                    "window is {}x{} after presenting {w}x{h}",
+                    r.right - r.left,
+                    r.bottom - r.top
+                );
+            }
         }
     }
 }
@@ -166,4 +191,37 @@ pub fn show_context_menu(window: &Window, menu: &Menu) {
             menu.show_context_menu_for_hwnd(h.0 as isize, None);
         }
     }
+}
+
+/// Copies a rectangle of the screen, as composed (layered windows included),
+/// into a 32-bit BMP file. Used only by the `--bench` UI walk, to see what the
+/// windows really look like on a real desktop.
+pub fn capture_screen(x: i32, y: i32, w: i32, h: i32, path: &std::path::Path) -> std::io::Result<()> {
+    let err = || std::io::Error::other("screen capture failed");
+    if w <= 0 || h <= 0 {
+        return Err(err());
+    }
+    let dib = Dib::new(w, h).ok_or_else(err)?;
+    // SAFETY: the screen DC is released below; the DIB holds w*h*4 bytes.
+    let pixels = unsafe {
+        let screen = GetDC(None);
+        let ok = BitBlt(dib.dc, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT);
+        ReleaseDC(None, screen);
+        ok.map_err(|_| err())?;
+        std::slice::from_raw_parts(dib.bits, (w * h * 4) as usize).to_vec()
+    };
+    let mut out = Vec::with_capacity(54 + pixels.len());
+    let file_size = 54 + pixels.len() as u32;
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&(-h).to_le_bytes()); // top-down
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&[0u8; 24]);
+    out.extend_from_slice(&pixels);
+    std::fs::write(path, out)
 }

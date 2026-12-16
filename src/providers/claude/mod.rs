@@ -34,6 +34,8 @@ pub static DESCRIPTOR: Descriptor = Descriptor {
 pub struct ClaudeProvider {
     /// Modification time of the bridge file when it was last read.
     seen_mtime: Option<SystemTime>,
+    /// Modification time of the bridge's heartbeat file when last read.
+    beat_mtime: Option<SystemTime>,
     last: Option<UsageState>,
     force: bool,
     /// Expiry of the soonest usage window, so the state is recomputed when it passes.
@@ -49,6 +51,7 @@ impl ClaudeProvider {
     pub fn new() -> ClaudeProvider {
         ClaudeProvider {
             seen_mtime: None,
+            beat_mtime: None,
             last: None,
             force: true,
             next_expiry: None,
@@ -74,13 +77,21 @@ impl Provider for ClaudeProvider {
     fn poll_usage(&mut self, ctx: &UsageContext<'_>) -> Option<UsageState> {
         let path = super::claude_usage_file(ctx.data_dir);
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let beat_path = ctx.data_dir.join(statusline::SEEN_FILE);
+        let beat_mtime = std::fs::metadata(&beat_path).and_then(|m| m.modified()).ok();
         let settings_mtime = self
             .settings_file
             .as_ref()
             .and_then(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok());
         let settings_changed = settings_mtime != self.settings_mtime;
         let expired = self.next_expiry.is_some_and(|t| t <= ctx.now);
-        if !self.force && !expired && !settings_changed && mtime == self.seen_mtime && self.last.is_some() {
+        if !self.force
+            && !expired
+            && !settings_changed
+            && mtime == self.seen_mtime
+            && beat_mtime == self.beat_mtime
+            && self.last.is_some()
+        {
             return None;
         }
         if settings_changed || self.force {
@@ -95,9 +106,13 @@ impl Provider for ClaudeProvider {
         }
         self.force = false;
         self.seen_mtime = mtime;
+        self.beat_mtime = beat_mtime;
         let mut state = usage::read(&path, ctx.now);
         if self.connected && state == UsageState::Unavailable(usage::NOT_CONNECTED.into()) {
-            state = UsageState::Unavailable(usage::WAITING.into());
+            let beat = std::fs::read(&beat_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<statusline::SeenRecord>(&b).ok());
+            state = UsageState::Unavailable(usage::waiting_reason(beat.as_ref()).into());
         }
         self.next_expiry = state.windows().iter().filter_map(|w| w.resets_at).min();
         if self.last.as_ref() == Some(&state) {

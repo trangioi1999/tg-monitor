@@ -81,9 +81,40 @@ pub enum JobResult {
 }
 
 /// A CLI process that is polled to completion with a deadline.
+///
+/// Its stdout and stderr are drained by two threads while it runs. Reading them
+/// only after exit deadlocks: a CLI that prints more than the pipe buffer holds
+/// (4 KB on Windows; a spinner on stderr is enough) blocks on its write and never
+/// exits.
 pub struct CliJob {
     child: Child,
     deadline: Instant,
+    stdout: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
+}
+
+/// Most output kept per stream; the rest is read and dropped.
+const MAX_OUTPUT: usize = 1 << 20;
+
+fn drain(stream: Option<impl std::io::Read + Send + 'static>) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    let mut stream = stream?;
+    std::thread::Builder::new()
+        .name("cli-output".into())
+        .spawn(move || {
+            let mut kept = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let room = MAX_OUTPUT.saturating_sub(kept.len());
+                        kept.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                }
+            }
+            kept
+        })
+        .ok()
 }
 
 impl CliJob {
@@ -96,9 +127,14 @@ impl CliJob {
             .env("NO_COLOR", "1")
             .env("TERM", "dumb");
         crate::platform::process::configure_background_command(&mut cmd);
+        let mut child = cmd.spawn()?;
+        let stdout = drain(child.stdout.take());
+        let stderr = drain(child.stderr.take());
         Ok(CliJob {
-            child: cmd.spawn()?,
+            child,
             deadline: Instant::now() + timeout,
+            stdout,
+            stderr,
         })
     }
 
@@ -106,15 +142,21 @@ impl CliJob {
     pub fn poll(&mut self) -> Option<JobResult> {
         match self.child.try_wait() {
             Ok(Some(status)) => {
-                let mut stdout = Vec::new();
-                let mut stderr = Vec::new();
-                use std::io::Read;
-                if let Some(mut s) = self.child.stdout.take() {
-                    let _ = s.read_to_end(&mut stdout);
-                }
-                if let Some(mut s) = self.child.stderr.take() {
-                    let _ = s.read_to_end(&mut stderr);
-                }
+                // The streams close when the process exits, unless a grandchild
+                // kept them open; then join would wait for it too, so only join a
+                // reader that has finished.
+                let take = |h: &mut Option<std::thread::JoinHandle<Vec<u8>>>| {
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while h.as_ref().is_some_and(|h| !h.is_finished()) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    match h.take() {
+                        Some(h) if h.is_finished() => h.join().unwrap_or_default(),
+                        _ => Vec::new(),
+                    }
+                };
+                let stdout = take(&mut self.stdout);
+                let stderr = take(&mut self.stderr);
                 Some(JobResult::Finished {
                     success: status.success(),
                     stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -158,6 +200,41 @@ mod tests {
     fn missing_explicit_path_is_not_found() {
         assert!(locate("definitely-not-a-real-cli-xyz", None).is_none());
         assert!(locate("x", Some("/definitely/not/here")).is_none());
+    }
+
+    fn wait(mut job: CliJob) -> JobResult {
+        loop {
+            if let Some(r) = job.poll() {
+                break r;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A CLI that writes more than a pipe buffer holds must still finish: its
+    /// output is drained while it runs (kiro-cli's MCP spinner on stderr hung).
+    #[test]
+    fn large_output_does_not_block_the_cli() {
+        #[cfg(unix)]
+        let job = CliJob::spawn(
+            Path::new("/bin/sh"),
+            &["-c", "head -c 300000 /dev/zero | tr '\\0' x >&2; echo done"],
+            Duration::from_secs(20),
+        );
+        #[cfg(windows)]
+        let job = CliJob::spawn(
+            Path::new("powershell"),
+            &["-NoProfile", "-Command", "[Console]::Error.Write('x' * 300000); 'done'"],
+            Duration::from_secs(60),
+        );
+        let res = wait(job.unwrap());
+        match res {
+            JobResult::Finished { stdout, stderr, .. } => {
+                assert_eq!(stdout.trim(), "done");
+                assert_eq!(stderr.len(), 300000);
+            }
+            other => panic!("expected the job to finish, got {other:?}"),
+        }
     }
 
     #[cfg(unix)]

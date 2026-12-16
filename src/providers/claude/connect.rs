@@ -26,11 +26,34 @@ pub fn settings_path() -> Option<PathBuf> {
     crate::platform::home_dir().map(|h| h.join(".claude").join("settings.json"))
 }
 
-/// The status line command that runs this executable's bridge. The path is quoted
-/// and uses `/` so the same command works in Git Bash, sh and cmd.
+/// The status line command that runs this executable's bridge.
+///
+/// On Windows, Claude Code runs it through Git Bash, or through PowerShell when
+/// Git Bash is absent. A bare path with `/` runs in both (and in cmd and sh); a
+/// quoted path does not run in PowerShell, which reads it as a string. So the
+/// path is left bare when it can be: on Windows a path with spaces is replaced
+/// by its short (8.3) form when the volume has one. Only otherwise is it quoted.
 pub fn bridge_command(exe: &Path) -> String {
-    let path = exe.display().to_string().replace('\\', "/");
-    format!("\"{path}\" statusline")
+    let path = command_path(exe);
+    if path
+        .chars()
+        .any(|c| c.is_whitespace() || "\"'`$&|;<>()^%!#".contains(c))
+    {
+        format!("\"{path}\" statusline")
+    } else {
+        format!("{path} statusline")
+    }
+}
+
+fn command_path(exe: &Path) -> String {
+    let full = exe.display().to_string();
+    #[cfg(target_os = "windows")]
+    let full = if full.contains(' ') {
+        crate::platform::system::short_path(exe).unwrap_or(full)
+    } else {
+        full
+    };
+    full.replace('\\', "/")
 }
 
 /// A bridge command of this app, under its current or its former name (`ai-monitor`).
@@ -186,7 +209,7 @@ mod tests {
         .unwrap();
         connect(&file, Path::new("C:\\Tools\\tg-monitor.exe"), &dir).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(v["statusLine"]["command"], "\"C:/Tools/tg-monitor.exe\" statusline");
+        assert_eq!(v["statusLine"]["command"], "C:/Tools/tg-monitor.exe statusline");
         assert_eq!(v["statusLine"]["padding"], 0);
         assert_eq!(
             std::fs::read_to_string(dir.join(CHAIN_FILE)).unwrap(),
@@ -251,5 +274,18 @@ mod tests {
         assert!(connect(&file, Path::new("/x/tg-monitor"), &dir).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ // comment\n}");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn bridge_path_is_bare_when_it_can_be() {
+        // Bare, so PowerShell runs it too; quoted only when the path has a space.
+        assert_eq!(
+            bridge_command(Path::new("/opt/tg/tg-monitor")),
+            "/opt/tg/tg-monitor statusline"
+        );
+        assert_eq!(
+            bridge_command(Path::new("/opt/TG Monitor/tg-monitor")),
+            "\"/opt/TG Monitor/tg-monitor\" statusline"
+        );
     }
 }

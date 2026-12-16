@@ -31,7 +31,11 @@ pub static DESCRIPTOR: Descriptor = Descriptor {
     },
 };
 
-const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
+/// `kiro-cli chat --no-interactive` first waits for the user's MCP servers to
+/// start, up to its `mcp.noInteractiveTimeout` (30 s by default in the Amazon Q
+/// CLI it derives from), and only then runs `/usage`. So the limit has to be
+/// well above 30 s, or every query of a user with MCP servers times out.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(90);
 /// After a failed sign-in check, look again soon so the row updates once the user signs in.
 const SIGN_IN_RETRY: Duration = Duration::from_secs(60);
 /// Shown when Kiro is on this machine but the CLI, the only usage source, is not.
@@ -78,7 +82,10 @@ impl KiroProvider {
                 Err(e) if success => UsageState::Unavailable(e),
                 Err(_) => UsageState::Unavailable(usage::failure_reason(&stdout, &stderr)),
             },
-            JobResult::TimedOut => UsageState::Unavailable("kiro-cli /usage timed out".into()),
+            JobResult::TimedOut => UsageState::Unavailable(format!(
+                "kiro-cli /usage gave no answer in {} s (it first waits for your MCP servers)",
+                QUERY_TIMEOUT.as_secs()
+            )),
             JobResult::Failed(e) => UsageState::Unavailable(format!("kiro-cli failed: {e}")),
         }
     }

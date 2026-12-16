@@ -185,3 +185,18 @@ pub fn run_in_terminal(program: &Path, args: &[&str], _data_dir: &Path) -> std::
         .spawn()
         .map(|_| ())
 }
+
+/// The short (8.3) form of an existing path, if the volume keeps short names and
+/// the short form has no spaces left.
+pub fn short_path(path: &Path) -> Option<String> {
+    use ::windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    let long = HSTRING::from(path.as_os_str());
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `long` is NUL-terminated; the buffer length is passed.
+    let n = unsafe { GetShortPathNameW(&long, Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let s = String::from_utf16(&buf[..n]).ok()?;
+    (!s.contains(' ')).then_some(s)
+}

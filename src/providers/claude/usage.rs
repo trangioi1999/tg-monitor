@@ -6,8 +6,21 @@ use super::statusline::{BridgeRecord, RateWindow};
 use crate::core::state::{UsagePeriod, UsageSource, UsageState, UsageWindow};
 
 pub const NOT_CONNECTED: &str = "Not connected. Click Connect.";
-/// Shown when the status line is set up but Claude Code has not sent data yet.
-pub const WAITING: &str = "Connected. Limits appear after your next reply in Claude Code.";
+/// Connected, but Claude Code has not run the bridge since. A Claude Code that
+/// was already open must be restarted to read the new status line.
+pub const NEVER_RAN: &str =
+    "Claude Code has not run the bridge yet. Send a message; restart Claude Code if this stays.";
+/// The bridge ran, but Claude Code sent no `rate_limits`. Its docs: they are sent
+/// only to claude.ai Pro, Max and Ultra sign-ins, after the first reply.
+pub const NO_LIMITS: &str = "No plan limits from Claude Code. They need a claude.ai Pro/Max sign-in.";
+
+/// Why a connected bridge has no usage yet, from its heartbeat record.
+pub fn waiting_reason(beat: Option<&super::statusline::SeenRecord>) -> &'static str {
+    match beat {
+        None => NEVER_RAN,
+        Some(_) => NO_LIMITS,
+    }
+}
 
 fn at(secs: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64)
@@ -153,5 +166,17 @@ mod tests {
     fn missing_file_is_unavailable() {
         let s = read(std::path::Path::new("/definitely/not/here.json"), SystemTime::now());
         assert_eq!(s, UsageState::Unavailable(NOT_CONNECTED.into()));
+    }
+
+    #[test]
+    fn waiting_reason_tells_never_ran_from_no_limits() {
+        use crate::providers::claude::statusline::SeenRecord;
+        assert_eq!(waiting_reason(None), NEVER_RAN);
+        let beat = SeenRecord {
+            at: 1,
+            version: Some("2.1.0".into()),
+            rate_limits: false,
+        };
+        assert_eq!(waiting_reason(Some(&beat)), NO_LIMITS);
     }
 }
