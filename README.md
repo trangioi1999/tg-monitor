@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/icon.png" alt="TG Monitor" width="72" height="72" />
+</p>
+
 # TG Monitor
 
 A small floating desktop widget, written in Rust, that shows which AI coding agents
