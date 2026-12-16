@@ -475,7 +475,7 @@ mod probe {
                 let screen = GetDC(None);
                 let dib = Dib::new(screen, w, h);
                 let dst = std::slice::from_raw_parts_mut(dib.bits, (w * h * 4) as usize);
-                for (d, s) in dst.chunks_exact_mut(4).zip(pm.pixels()) {
+                for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(pm.pixels()) {
                     // tiny-skia is premultiplied RGBA; ULW wants premultiplied BGRA.
                     d.copy_from_slice(&[s.blue(), s.green(), s.red(), s.alpha()]);
                 }
@@ -517,7 +517,13 @@ mod probe {
                     return Err(format!("BitBlt failed: {e}"));
                 }
                 let src = std::slice::from_raw_parts(dib.bits, (w * h * 4) as usize);
-                for (d, s) in pm.data_mut().chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                for (d, s) in pm
+                    .data_mut()
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<4>().0)
+                {
                     d.copy_from_slice(&[s[2], s[1], s[0], 255]);
                 }
                 drop(dib);

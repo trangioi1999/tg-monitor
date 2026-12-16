@@ -114,7 +114,7 @@ impl Presenter {
             }
             let Some(dib) = &self.dib else { return };
             let dst = std::slice::from_raw_parts_mut(dib.bits, (w * h * 4) as usize);
-            for (d, s) in dst.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
+            for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(pm.data().as_chunks::<4>().0) {
                 // tiny-skia: premultiplied RGBA → GDI: premultiplied BGRA
                 d[0] = s[2];
                 d[1] = s[1];
