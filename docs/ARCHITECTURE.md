@@ -211,7 +211,7 @@ separate fields. One is never derived from the other.
 
 ## 6. Phases
 
-Status: phases 0–4 are implemented. CI (`.github/workflows/ci.yml`) builds, tests,
+Status: phases 0–4 are implemented. Measured results are in the README (CI run 49725089841). CI (`.github/workflows/ci.yml`) builds, tests,
 packages and benchmarks on all three targets. Not done: Developer ID signing and
 notarization (needs an Apple account), Authenticode signing.
 

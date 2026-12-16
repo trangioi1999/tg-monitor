@@ -129,7 +129,18 @@ Set `AI_MONITOR_DATA_DIR` to use a different folder.
 Measured on GitHub-hosted runners with `ai-monitor --bench 25`. The window was visible, the
 process scan ran every 3 s, and CPU was averaged after a 6 s warm-up.
 
-RESULTS_TABLE
+| | Windows 11 x64 | macOS arm64 | macOS x64 |
+|---|---|---|---|
+| RAM, expanded | 20.5 MB | 15.8 MB | 11.9 MB |
+| RAM, compact | 18.6 MB | 13.0 MB | 8.8 MB |
+| CPU, average (expanded / compact) | 0.22 % / 0.16 % | 0.16 % / 0.19 % | 0.20 % / 0.18 % |
+| CPU, highest 3 s sample | 0.52 % | 0.40 % | 0.51 % |
+| Process scan | ~3 ms | 5–17 ms | 8–13 ms |
+| Redraws | one per change (about every 3 s while RAM/CPU figures change) | same | same |
+| Binary size | 3.5 MB | 3.6 MB | 3.8 MB |
+
+CI also starts a real Claude Code process (`claude mcp serve`) and checks that
+the widget counts it as exactly **1** session. This check passed on all three platforms.
 
 RAM is the working set on Windows, and on macOS it is the physical footprint
 (the figure Activity Monitor shows). These are CI virtual machines, so treat the numbers as
