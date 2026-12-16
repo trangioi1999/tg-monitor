@@ -167,6 +167,20 @@ pub fn parse(text: &str) -> Result<KiroUsage, String> {
 /// Turns a failed run into a short, user-facing reason.
 pub const NOT_SIGNED_IN: &str = "Not signed in to Kiro CLI.";
 
+/// kiro-cli exited normally but printed no credits: say so, with its first
+/// error line if it printed one (e.g. a broken agent config of another tool).
+pub fn no_output_reason(stderr: &str) -> String {
+    let err = clean(stderr)
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("Error"))
+        .map(|l| l.chars().take(70).collect::<String>());
+    match err {
+        Some(e) => format!("kiro-cli printed no credits. It said: {e}"),
+        None => "kiro-cli /usage printed no credits in non-interactive mode".into(),
+    }
+}
+
 pub fn failure_reason(stdout: &str, stderr: &str) -> String {
     let all = format!("{stdout}\n{stderr}").to_ascii_lowercase();
     if all.contains("not logged in") || all.contains("login") || all.contains("sign in") {

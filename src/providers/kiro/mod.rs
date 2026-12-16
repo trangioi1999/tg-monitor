@@ -68,7 +68,11 @@ impl KiroProvider {
                 stdout,
                 stderr,
                 success,
-            } => match usage::parse(&stdout) {
+            } => match usage::parse(&stdout).or_else(|e| {
+                // The Amazon Q CLI that kiro-cli derives from prints slash
+                // command output on stderr, so look there too.
+                usage::parse(&stderr).map_err(|_| e)
+            }) {
                 Ok(u) => {
                     let mut windows = vec![u.monthly];
                     windows.extend(u.bonus);
@@ -78,6 +82,9 @@ impl KiroProvider {
                         plan: u.plan,
                         notes: u.notes,
                     }
+                }
+                Err(_) if success && stdout.trim().is_empty() => {
+                    UsageState::Unavailable(usage::no_output_reason(&stderr))
                 }
                 Err(e) if success => UsageState::Unavailable(e),
                 Err(_) => UsageState::Unavailable(usage::failure_reason(&stdout, &stderr)),
