@@ -108,6 +108,13 @@ pub fn start(now: SystemTime, claude_version: Option<&str>) -> Result<HttpJob, U
         return Err(UsageState::Unavailable(EXPIRED.into()));
     }
     let route = route();
+    if route.gateway {
+        tracing::info!(
+            "Claude usage via gateway {} ({} custom header(s))",
+            host_of(&route.url),
+            route.headers.len()
+        );
+    }
     let mut headers: Vec<(String, String)> = vec![
         ("Authorization".into(), format!("Bearer {}", token.access)),
         ("anthropic-beta".into(), OAUTH_BETA.to_owned()),
@@ -125,13 +132,34 @@ pub struct Route {
     pub gateway: bool,
 }
 
-/// A value of Claude Code's `env` settings, or of this process's environment.
-fn claude_env(settings: Option<&Value>, key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .or_else(|| settings?.get("env")?.get(key)?.as_str().map(str::to_owned))
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split('/').next().unwrap_or(rest)
+}
+
+/// A value of this process's environment (if non-empty), else Claude Code's `env` settings.
+fn claude_env_with(env_val: Option<String>, settings: Option<&Value>, key: &str) -> Option<String> {
+    env_val
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
+        .or_else(|| {
+            settings?
+                .get("env")?
+                .get(key)?
+                .as_str()
+                .map(|s| s.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+}
+
+fn claude_env(settings: Option<&Value>, key: &str) -> Option<String> {
+    claude_env_with(std::env::var(key).ok(), settings, key)
+}
+
+/// Parses Claude Code's `settings.json`, tolerating a leading UTF-8 BOM (common on Windows).
+fn parse_settings_bytes(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    serde_json::from_slice(body)
 }
 
 /// `Name: value` lines, as Claude Code reads `ANTHROPIC_CUSTOM_HEADERS`.
@@ -170,9 +198,16 @@ pub fn route_from(settings: Option<&Value>) -> Route {
 }
 
 pub fn route() -> Route {
-    let settings = super::connect::settings_path()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let settings = super::connect::settings_path().and_then(|p| {
+        let bytes = std::fs::read(&p).ok()?;
+        match parse_settings_bytes(&bytes) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!("Cannot parse Claude settings.json ({e}); using api.anthropic.com");
+                None
+            }
+        }
+    });
     route_from(settings.as_ref())
 }
 
@@ -361,5 +396,20 @@ mod tests {
         let plain = serde_json::json!({"env":{"ANTHROPIC_BASE_URL":"http://gw.example.dev"}});
         assert_eq!(route_from(Some(&plain)).url, USAGE_URL);
         assert_eq!(route_from(None).url, USAGE_URL);
+    }
+
+    #[test]
+    fn settings_utf8_bom_and_empty_env_fallback() {
+        let with_bom = b"\xEF\xBB\xBF{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://gw.example.dev\"}}";
+        let v = parse_settings_bytes(with_bom).expect("BOM settings should parse");
+        assert_eq!(
+            claude_env_with(Some("   ".into()), Some(&v), "ANTHROPIC_BASE_URL").as_deref(),
+            Some("https://gw.example.dev")
+        );
+        assert_eq!(
+            claude_env_with(Some("https://override.dev".into()), Some(&v), "ANTHROPIC_BASE_URL").as_deref(),
+            Some("https://override.dev")
+        );
+        assert_eq!(host_of("https://gw.example.dev/api/oauth/usage"), "gw.example.dev");
     }
 }
