@@ -92,13 +92,69 @@ fn parsed(kind: IconKind) -> Option<&'static Path> {
     cache[i].as_ref()
 }
 
+fn arc_path(cx: f32, cy: f32, r: f32, start_deg: f32, end_deg: f32) -> Option<Path> {
+    let steps = 24usize;
+    let start = start_deg.to_radians();
+    let end = end_deg.to_radians();
+    let mut pb = PathBuilder::new();
+    for i in 0..=steps {
+        let a = start + (end - start) * i as f32 / steps as f32;
+        let (x, y) = (cx + r * a.cos(), cy + r * a.sin());
+        if i == 0 {
+            pb.move_to(x, y);
+        } else {
+            pb.line_to(x, y);
+        }
+    }
+    pb.finish()
+}
+
+/// Draws the TG Monitor gauge-ring + AI sparkle mark in a 24×24 coordinate space.
+/// When `monochrome` is `Some(c)`, all parts use `c` (for macOS template menu bar icons).
+fn draw_app_logo(pm: &mut Pixmap, rect: Rect, spark_color: Rgba, monochrome: Option<Rgba>) {
+    let ts = Transform::from_row(rect.w / 24.0, 0.0, 0.0, rect.h / 24.0, rect.x, rect.y);
+    let stroke = Stroke {
+        width: 2.7,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    let segments: [(f32, f32, Rgba); 3] = [
+        // Top-left terracotta-coral (Claude)
+        (158.0, 254.0, Rgba::rgb(224, 138, 107)),
+        // Top-right violet (Kiro)
+        (286.0, 382.0, Rgba::rgb(165, 116, 255)),
+        // Bottom sky blue (Codex / Gemini)
+        (48.0, 132.0, Rgba::rgb(77, 152, 255)),
+    ];
+    for (s_deg, e_deg, c) in segments {
+        if let Some(p) = arc_path(12.0, 12.0, 9.2, s_deg, e_deg) {
+            pm.stroke_path(&p, &paint(monochrome.unwrap_or(c)), &stroke, ts, None);
+        }
+    }
+    // Active emerald status dot on the upper-right rim
+    let dot_a = (-42.0f32).to_radians();
+    let (dx, dy) = (12.0 + 9.2 * dot_a.cos(), 12.0 + 9.2 * dot_a.sin());
+    if let Some(dot) = PathBuilder::from_circle(dx, dy, 2.3) {
+        let dot_color = monochrome.unwrap_or(Rgba::rgb(74, 222, 128));
+        pm.fill_path(&dot, &paint(dot_color), FillRule::Winding, ts, None);
+    }
+    // Center 4-pointed AI sparkle
+    if let Some(p) = sparkle() {
+        let inset = 0.27;
+        let inner = Rect::new(
+            rect.x + rect.w * inset,
+            rect.y + rect.h * inset,
+            rect.w * (1.0 - 2.0 * inset),
+            rect.h * (1.0 - 2.0 * inset),
+        );
+        fill(pm, &p, inner, monochrome.unwrap_or(spark_color));
+    }
+}
+
 pub fn draw(pm: &mut Pixmap, kind: IconKind, rect: Rect, color: Rgba) {
     match kind {
-        IconKind::AppLogo => {
-            if let Some(p) = sparkle() {
-                fill(pm, &p, rect, color);
-            }
-        }
+        IconKind::AppLogo => draw_app_logo(pm, rect, color, None),
         IconKind::Provider(id) => super::logos::draw(pm, id, rect),
         _ => {
             let (Some(path), Some((_, width))) = (parsed(kind), line_icon(kind)) else {
@@ -123,17 +179,12 @@ pub fn tray_icon_rgba(size: u32, template: bool) -> Vec<u8> {
         return vec![0; (size * size * 4) as usize];
     };
     let s = size as f32;
-    let color = if template {
-        Rgba::rgb(0, 0, 0)
+    let rect = Rect::new(s * 0.06, s * 0.06, s * 0.88, s * 0.88);
+    if template {
+        draw_app_logo(&mut pm, rect, Rgba::rgb(0, 0, 0), Some(Rgba::rgb(0, 0, 0)));
     } else {
-        Rgba::rgb(217, 119, 87)
-    };
-    draw(
-        &mut pm,
-        IconKind::AppLogo,
-        Rect::new(s * 0.06, s * 0.06, s * 0.88, s * 0.88),
-        color,
-    );
+        draw_app_logo(&mut pm, rect, Rgba::rgb(238, 241, 248), None);
+    }
     pm.pixels()
         .iter()
         .flat_map(|p| {
