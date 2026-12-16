@@ -99,10 +99,6 @@ pub mod process {
         false
     }
 
-    pub fn listening_ports(_pid: u32) -> Vec<u16> {
-        Vec::new()
-    }
-
     pub fn cli_search_dirs() -> Vec<PathBuf> {
         let mut dirs = vec![PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin")];
         if let Some(h) = super::super::home_dir() {

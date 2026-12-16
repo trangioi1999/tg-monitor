@@ -70,7 +70,7 @@ pub enum UsageSource {
     ClaudeAccount,
     /// Kiro account usage limits, read with Kiro's own sign-in.
     KiroAccount,
-    /// Model quota from the running Antigravity app's local language server.
+    /// Model quota printed by Antigravity's own CLI (`agy usage`).
     AntigravityLocal,
 }
 

@@ -25,23 +25,3 @@ pub fn app_installed(name: &str) -> bool {
     PathBuf::from("/Applications").join(&app).is_dir()
         || super::super::home_dir().is_some_and(|h| h.join("Applications").join(&app).is_dir())
 }
-
-/// TCP ports a process listens on, from `lsof` (part of macOS).
-pub fn listening_ports(pid: u32) -> Vec<u16> {
-    let Ok(out) = std::process::Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", &pid.to_string(), "-Fn"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    let mut ports: Vec<u16> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.strip_prefix('n')?.rsplit_once(':')?.1.parse().ok())
-        .filter(|p| *p != 0)
-        .collect();
-    ports.sort_unstable();
-    ports.dedup();
-    ports
-}

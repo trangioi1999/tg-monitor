@@ -119,7 +119,20 @@ fn drain(stream: Option<impl std::io::Read + Send + 'static>) -> Option<std::thr
 
 impl CliJob {
     pub fn spawn(program: &Path, args: &[&str], timeout: Duration) -> std::io::Result<CliJob> {
+        Self::spawn_with(program, args, &[], timeout)
+    }
+
+    /// As `spawn`, with extra environment variables, run from the temp directory
+    /// (so the CLI sees no project files).
+    pub fn spawn_with(
+        program: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        timeout: Duration,
+    ) -> std::io::Result<CliJob> {
         let mut cmd = Command::new(program);
+        cmd.current_dir(std::env::temp_dir());
+        cmd.envs(env.iter().copied());
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -169,6 +182,16 @@ impl CliJob {
             }
             Ok(None) => None,
             Err(e) => Some(JobResult::Failed(e.to_string())),
+        }
+    }
+
+    /// Waits for the job (for use on a background thread).
+    pub fn wait(mut self) -> JobResult {
+        loop {
+            if let Some(r) = self.poll() {
+                return r;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 

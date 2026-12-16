@@ -47,50 +47,6 @@ impl Job<Response> {
     }
 }
 
-/// POST of a JSON body to a server on this machine (`127.0.0.1`) only. Such
-/// local servers use self-signed certificates, so the certificate is not
-/// checked here; no proxy, no redirects (a redirect could carry headers away).
-#[cfg(any(windows, target_os = "macos"))]
-pub fn post_local(port: u16, https: bool, path: &str, headers: &[(&'static str, String)], body: &str) -> Response {
-    let scheme = if https { "https" } else { "http" };
-    let url = format!("{scheme}://127.0.0.1:{port}{path}");
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(3)))
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .proxy(None)
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .disable_verification(true)
-                .build(),
-        )
-        .build()
-        .into();
-    let mut req = agent.post(&url).header("Content-Type", "application/json");
-    for (k, v) in headers {
-        req = req.header(*k, v.as_str());
-    }
-    match req.send(body) {
-        Ok(mut resp) => {
-            let status = resp.status().as_u16();
-            let body = resp
-                .body_mut()
-                .with_config()
-                .limit(4 << 20)
-                .read_to_string()
-                .map_err(|e| e.to_string())?;
-            Ok((status, body))
-        }
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub fn post_local(_port: u16, _https: bool, _path: &str, _headers: &[(&'static str, String)], _body: &str) -> Response {
-    Err("not supported on this platform".into())
-}
-
 #[cfg(any(windows, target_os = "macos"))]
 fn get_blocking(url: &str, headers: &[(&'static str, String)]) -> Response {
     let agent: ureq::Agent = ureq::Agent::config_builder()
