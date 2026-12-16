@@ -162,6 +162,42 @@ struct Shell {
     presents: u64,
     tooltip: String,
     bench: Option<Bench>,
+    /// Set before a change of mode or size: the widget's rectangle before it.
+    /// The next redraw keeps the corner of that rectangle nearest the screen
+    /// edges in place, so a pill at the bottom right grows up and left.
+    resize_anchor: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
+    /// Where the pill was before it expanded, and where the panel went. Collapsing
+    /// a panel that has not been moved puts the pill back exactly there.
+    pill_home: Option<(PhysicalPosition<i32>, PhysicalPosition<i32>)>,
+    /// Set with `pill_home`: the next redraw puts the widget exactly here.
+    place_at: Option<PhysicalPosition<i32>>,
+}
+
+/// The top-left of a window of `new` size that keeps the corner of `old_pos`/`old`
+/// nearest the monitor's edges where it was.
+fn anchored(
+    monitor: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
+    old_pos: PhysicalPosition<i32>,
+    old: PhysicalSize<u32>,
+    new: (u32, u32),
+) -> PhysicalPosition<i32> {
+    let (cx, cy) = (old_pos.x + old.width as i32 / 2, old_pos.y + old.height as i32 / 2);
+    let (right, bottom) = match monitor {
+        Some((mp, ms)) => (cx > mp.x + ms.width as i32 / 2, cy > mp.y + ms.height as i32 / 2),
+        None => (false, false),
+    };
+    PhysicalPosition::new(
+        if right {
+            old_pos.x + old.width as i32 - new.0 as i32
+        } else {
+            old_pos.x
+        },
+        if bottom {
+            old_pos.y + old.height as i32 - new.1 as i32
+        } else {
+            old_pos.y
+        },
+    )
 }
 
 pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
@@ -243,6 +279,9 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
         utc_offset: system::utc_offset_secs(),
         presents: 0,
         tooltip: String::new(),
+        resize_anchor: None,
+        pill_home: None,
+        place_at: None,
         bench: bench_secs.map(|s| Bench {
             started: now,
             until: now + Duration::from_secs(s.max(1)),
@@ -498,6 +537,16 @@ impl Shell {
         };
         pos.x -= offset.0 - self.card_offset.0;
         pos.y -= offset.1 - self.card_offset.1;
+        if let Some(p) = self.place_at.take() {
+            pos = p;
+        } else if let Some((old_pos, old_size)) = self.resize_anchor.take() {
+            pos = anchored(
+                monitor.as_ref().map(|m| (m.position(), m.size())),
+                old_pos,
+                old_size,
+                size,
+            );
+        }
         if self.wstate.card.is_some() {
             // An open card must not run off the screen sideways: shift the whole
             // window, and remember it so closing the card puts the pill back.
@@ -538,18 +587,43 @@ impl Shell {
         }
         // Close the card first so the pill returns to its own place.
         self.close_card();
+        let before = self
+            .widget
+            .as_ref()
+            .and_then(|s| Some((s.window.outer_position().ok()?, s.window.outer_size())));
         self.wstate.mode = mode;
         self.settings.mode = mode;
         if let Some(s) = self.widget.as_mut() {
             s.controller.reset();
         }
+        self.resize_anchor = before;
+        // A panel that was not moved collapses to the exact place of its pill.
+        let home = self.pill_home.take();
+        if mode == WindowMode::Compact
+            && let (Some((pill, panel)), Some((now, _))) = (home, before)
+            && panel == now
+        {
+            self.resize_anchor = None;
+            self.place_at = Some(pill);
+        }
         self.redraw_widget(true);
+        if mode == WindowMode::Expanded
+            && let (Some((pill, _)), Some(s)) = (before, self.widget.as_ref())
+            && let Ok(panel) = s.window.outer_position()
+        {
+            self.pill_home = Some((pill, panel));
+        }
         self.sync_menu();
         self.schedule_save();
     }
 
     fn set_size(&mut self, scale: f32) {
         self.settings.ui_scale = scale;
+        self.resize_anchor = self
+            .widget
+            .as_ref()
+            .and_then(|s| Some((s.window.outer_position().ok()?, s.window.outer_size())));
+        self.pill_home = None;
         self.redraw_widget(true);
         self.redraw(Kind::Menu);
         self.settings_changed(false);
@@ -1529,5 +1603,24 @@ impl ApplicationHandler<UserEvent> for Shell {
             w.shutdown();
         }
         self.save_now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resizing_keeps_the_corner_nearest_the_screen_edges() {
+        let screen = Some((PhysicalPosition::new(0, 0), PhysicalSize::new(1920, 1080)));
+        let pill = PhysicalSize::new(156, 54);
+        // Pill at the bottom right grows up and left; collapsing returns it.
+        let p = PhysicalPosition::new(1700, 1000);
+        let panel = anchored(screen, p, pill, (340, 300));
+        assert_eq!(panel, PhysicalPosition::new(1700 + 156 - 340, 1000 + 54 - 300));
+        assert_eq!(anchored(screen, panel, PhysicalSize::new(340, 300), (156, 54)), p);
+        // Pill at the top left keeps its top-left corner.
+        let q = PhysicalPosition::new(40, 40);
+        assert_eq!(anchored(screen, q, pill, (340, 300)), q);
     }
 }
