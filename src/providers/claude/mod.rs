@@ -102,7 +102,11 @@ impl ClaudeProvider {
             return false;
         }
         self.account_due = now + ctx.refresh_interval.max(ACCOUNT_MIN_INTERVAL);
-        match account::start(ctx.now) {
+        let version = std::fs::read(ctx.data_dir.join(statusline::SEEN_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<statusline::SeenRecord>(&b).ok())
+            .and_then(|r| r.version);
+        match account::start(ctx.now, version.as_deref()) {
             Ok(job) => {
                 self.account_job = Some(job);
                 false

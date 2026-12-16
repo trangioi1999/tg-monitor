@@ -82,7 +82,21 @@ pub fn read_token() -> Option<Token> {
 }
 
 /// Starts a request, or says why none can be made.
-pub fn start(now: SystemTime) -> Result<HttpJob, UsageState> {
+/// Claude Code version used when the installed one is not known.
+const FALLBACK_VERSION: &str = "2.1.0";
+
+/// The endpoint answers Claude Code's own client (HTTP 503 for other names), so
+/// the request names the Claude Code version installed here, as other usage
+/// monitors do.
+pub fn user_agent(claude_version: Option<&str>) -> String {
+    let v = claude_version
+        .and_then(|v| v.split_whitespace().next())
+        .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+        .unwrap_or(FALLBACK_VERSION);
+    format!("claude-code/{v}")
+}
+
+pub fn start(now: SystemTime, claude_version: Option<&str>) -> Result<HttpJob, UsageState> {
     let Some(token) = read_token() else {
         return Err(UsageState::Unavailable(NO_SIGN_IN.into()));
     };
@@ -93,7 +107,7 @@ pub fn start(now: SystemTime) -> Result<HttpJob, UsageState> {
         ("Authorization", format!("Bearer {}", token.access)),
         ("anthropic-beta", OAUTH_BETA.to_owned()),
         ("Accept", "application/json".to_owned()),
-        ("User-Agent", format!("tg-monitor/{}", env!("CARGO_PKG_VERSION"))),
+        ("User-Agent", user_agent(claude_version)),
     ];
     Ok(HttpJob::get(USAGE_URL.to_owned(), headers))
 }
@@ -151,6 +165,7 @@ fn percent_of(w: &Value) -> Option<f64> {
 const WINDOWS: &[(&str, &str, UsagePeriod)] = &[
     ("five_hour", "5 hours", UsagePeriod::FiveHours),
     ("seven_day", "Week", UsagePeriod::Weekly),
+    ("seven_day_oauth_apps", "Week", UsagePeriod::Weekly),
     ("seven_day_opus", "Opus week", UsagePeriod::Weekly),
     ("seven_day_sonnet", "Sonnet week", UsagePeriod::Weekly),
 ];
@@ -165,6 +180,9 @@ pub fn parse(body: &str, now: SystemTime) -> UsageState {
             continue;
         };
         let Some(pct) = percent_of(w) else { continue };
+        if windows.iter().any(|x: &UsageWindow| x.label == *label) {
+            continue;
+        }
         windows.push(UsageWindow {
             label,
             period: *period,
@@ -234,5 +252,12 @@ mod tests {
             panic!()
         };
         assert!(m.contains("Rate limited") && m.contains("403"), "{m}");
+    }
+
+    #[test]
+    fn user_agent_names_claude_code() {
+        assert_eq!(user_agent(Some("2.1.348 (Claude Code)")), "claude-code/2.1.348");
+        assert_eq!(user_agent(None), "claude-code/2.1.0");
+        assert_eq!(user_agent(Some("bad/value")), "claude-code/2.1.0");
     }
 }

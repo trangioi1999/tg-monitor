@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "tg-monitor"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "ab_glyph",
  "embed-manifest",
