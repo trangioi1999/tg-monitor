@@ -54,6 +54,8 @@ impl SnapshotSink for ProxySink {
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
 /// Kiro CLI installation guide, opened by the Get CLI buttons.
 const KIRO_CLI_DOCS: &str = "https://kiro.dev/docs/cli/";
+/// How often an always-on-top widget is put back on top.
+const TOP_CHECK: Duration = Duration::from_secs(2);
 const BENCH_WARMUP: Duration = Duration::from_secs(6);
 const SCREEN_MARGIN: f64 = 24.0;
 /// Hovering the pill this long opens its card.
@@ -171,6 +173,8 @@ struct Shell {
     pill_home: Option<(PhysicalPosition<i32>, PhysicalPosition<i32>)>,
     /// Set with `pill_home`: the next redraw puts the widget exactly here.
     place_at: Option<PhysicalPosition<i32>>,
+    /// Next time the widget is put back on top (see `window::keep_on_top`).
+    top_check_at: Instant,
 }
 
 /// The top-left of a window of `new` size that keeps the corner of `old_pos`/`old`
@@ -282,6 +286,7 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
         resize_anchor: None,
         pill_home: None,
         place_at: None,
+        top_check_at: now,
         bench: bench_secs.map(|s| Bench {
             started: now,
             until: now + Duration::from_secs(s.max(1)),
@@ -1571,12 +1576,24 @@ impl ApplicationHandler<UserEvent> for Shell {
         }
         let refresh_wake = self.refresh_tick(now);
         self.bench_tick(el);
+        // Not while the menu or Settings is open: they overlap the widget and
+        // raising it would cover them.
+        let others_open = self.menu_win.is_some() || self.settings_win.is_some();
+        if self.visible && self.settings.always_on_top && !others_open && now >= self.top_check_at {
+            self.top_check_at = now + TOP_CHECK;
+            if let Some(s) = &self.widget {
+                window::keep_on_top(&s.window);
+            }
+        }
         let mut wake: Option<Instant> = None;
         let mut at = |t: Option<Instant>| {
             if let Some(t) = t {
                 wake = Some(wake.map_or(t, |w| w.min(t)));
             }
         };
+        if self.visible && self.settings.always_on_top {
+            at(Some(self.top_check_at));
+        }
         at(self.save_at);
         at(self.card_due);
         at(refresh_wake);

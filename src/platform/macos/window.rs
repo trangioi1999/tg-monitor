@@ -107,6 +107,9 @@ pub fn platform_attributes(attrs: WindowAttributes) -> WindowAttributes {
 
 /// Floating widget behaviour: it shows on every Space and over full-screen apps,
 /// stays out of Cmd+` cycling, and does not hide when another app is active.
+/// Window levels keep the widget on top on macOS; nothing to re-assert.
+pub fn keep_on_top(_window: &Window) {}
+
 pub fn configure(window: &Window) {
     if let Some(win) = ns_window(window) {
         win.setCollectionBehavior(

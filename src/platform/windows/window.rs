@@ -184,6 +184,31 @@ pub fn platform_attributes(attrs: WindowAttributes) -> WindowAttributes {
 
 pub fn configure(_window: &Window) {}
 
+/// Puts a visible always-on-top widget back on top, and back on screen.
+///
+/// The taskbar is a topmost window too: clicking it raises it over other
+/// topmost windows, so a widget placed on the taskbar vanished behind it.
+/// "Show desktop" (Win+D) can also hide it. Called every few seconds; it does
+/// not take focus and costs one SetWindowPos.
+pub fn keep_on_top(window: &Window) {
+    let Some(h) = hwnd(window) else { return };
+    // SAFETY: h is a live window owned by winit.
+    unsafe {
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+        let _ = SetWindowPos(
+            h,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
 pub fn show_context_menu(window: &Window, menu: &Menu) {
     if let Some(h) = hwnd(window) {
         // SAFETY: h is a live top-level window of this thread.
