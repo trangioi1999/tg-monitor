@@ -47,6 +47,25 @@ jobs:
         shell: bash
         run: ls -l target/release/examples/ | grep stack_probe
 
+      # Results as annotations as well, so they can be read through the REST API
+      # (check-runs/{id}/annotations) without downloading artifacts.
+      - name: Publish results as annotations
+        if: always()
+        shell: bash
+        run: |
+          for f in probe-out/*.json; do
+            [ -f "$f" ] || continue
+            echo "::notice title=$(basename "$f")::$(tr -d '\n' < "$f")"
+          done
+          for f in probe-out/*.png; do
+            [ -f "$f" ] || continue
+            i=0
+            base64 < "$f" | tr -d '\n' | fold -w 60000 | while read -r chunk; do
+              echo "::notice title=$(basename "$f")#$i::$chunk"
+              i=$((i+1))
+            done
+          done
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
