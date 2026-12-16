@@ -1,0 +1,126 @@
+//! AppKit presenter and window tweaks.
+//!
+//! The widget is a borderless, non-opaque `NSWindow` (winit `transparent`). Its
+//! content view is layer-backed, and the layer shows an `NSBitmapImageRep` holding
+//! the premultiplied RGBA pixmap. Stack validation showed per-pixel alpha working
+//! on Apple silicon and Intel. softbuffer cannot do this: it drops alpha on macOS.
+
+use objc2::AllocAnyThread;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2_app_kit::{
+    NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage, NSView, NSWindow, NSWindowCollectionBehavior,
+};
+use objc2_foundation::{NSSize, NSString};
+use tiny_skia::Pixmap;
+use tray_icon::menu::{ContextMenu, Menu};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::{Window, WindowAttributes};
+
+pub use super::tray::tray_icon_image;
+
+fn ns_view(window: &Window) -> Option<Retained<NSView>> {
+    match window.window_handle().ok()?.as_raw() {
+        // SAFETY: winit guarantees a valid NSView for the window's lifetime, and these
+        // functions run on the main thread (inside event loop callbacks).
+        RawWindowHandle::AppKit(h) => unsafe { Retained::retain(h.ns_view.as_ptr().cast::<NSView>()) },
+        _ => None,
+    }
+}
+
+fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
+    ns_view(window)?.window()
+}
+
+pub struct Presenter;
+
+impl Presenter {
+    pub fn new() -> Presenter {
+        Presenter
+    }
+
+    pub fn present(&mut self, window: &Window, pm: &Pixmap) {
+        let Some(view) = ns_view(window) else { return };
+        let scale = window.scale_factor();
+        let (w, h) = (pm.width() as isize, pm.height() as isize);
+        // SAFETY: the bitmap rep allocates its own buffer of bytesPerRow*height bytes,
+        // which we fill completely. All AppKit calls happen on the main thread.
+        unsafe {
+            let Some(rep) = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                w,
+                h,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                NSBitmapFormat(0), // alpha last, premultiplied: tiny-skia's layout
+                w * 4,
+                32,
+            ) else {
+                return;
+            };
+            let dst = std::slice::from_raw_parts_mut(rep.bitmapData(), (w * h * 4) as usize);
+            dst.copy_from_slice(pm.data());
+            let points = NSSize::new(w as f64 / scale, h as f64 / scale);
+            rep.setSize(points);
+            let image = NSImage::initWithSize(NSImage::alloc(), points);
+            image.addRepresentation(&rep);
+            view.setWantsLayer(true);
+            if let Some(layer) = view.layer() {
+                let obj: &AnyObject = &image;
+                layer.setContents(Some(obj));
+                layer.setContentsScale(scale);
+            }
+        }
+        // The window shadow follows the alpha shape. Recompute it for the new content.
+        if let Some(win) = view.window() {
+            win.invalidateShadow();
+        }
+    }
+
+    pub fn set_tooltip(&mut self, window: &Window, text: &str) {
+        if let Some(view) = ns_view(window) {
+            view.setToolTip(Some(&NSString::from_str(text)));
+        }
+    }
+}
+
+impl Default for Presenter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn platform_attributes(attrs: WindowAttributes) -> WindowAttributes {
+    use winit::platform::macos::WindowAttributesExtMacOS;
+    attrs
+        .with_transparent(true)
+        .with_has_shadow(true)
+        .with_movable_by_window_background(false)
+}
+
+/// Floating widget behaviour: it shows on every Space and over full-screen apps,
+/// stays out of Cmd+` cycling, and does not hide when another app is active.
+pub fn configure(window: &Window) {
+    if let Some(win) = ns_window(window) {
+        win.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        win.setHidesOnDeactivate(false);
+    }
+}
+
+pub fn show_context_menu(window: &Window, menu: &Menu) {
+    if let Some(view) = ns_view(window) {
+        // SAFETY: the view is alive and we are on the main thread.
+        unsafe {
+            menu.show_context_menu_for_nsview(Retained::as_ptr(&view).cast(), None);
+        }
+    }
+}

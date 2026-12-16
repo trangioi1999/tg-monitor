@@ -106,10 +106,7 @@ mod probe {
         let mut out_dir = PathBuf::from(".");
         while let Some(a) = args.next() {
             match a.as_str() {
-                "--idle-secs" => {
-                    idle =
-                        Duration::from_secs(args.next().and_then(|v| v.parse().ok()).unwrap_or(10))
-                }
+                "--idle-secs" => idle = Duration::from_secs(args.next().and_then(|v| v.parse().ok()).unwrap_or(10)),
                 "--out" => out_dir = PathBuf::from(args.next().unwrap_or_else(|| ".".into())),
                 _ => {}
             }
@@ -140,9 +137,7 @@ mod probe {
         report.insert("redraws".into(), probe.redraws.into());
         let json = serde_json::Value::Object(report);
         println!("PROBE_RESULT {json}");
-        let path = probe
-            .out_dir
-            .join(format!("probe-{}.json", presenter.name()));
+        let path = probe.out_dir.join(format!("probe-{}.json", presenter.name()));
         std::fs::write(path, serde_json::to_string_pretty(&json).unwrap()).ok();
     }
 
@@ -151,9 +146,7 @@ mod probe {
             self.sys.refresh_processes_specifics(
                 sysinfo::ProcessesToUpdate::Some(&[self.pid]),
                 true,
-                sysinfo::ProcessRefreshKind::nothing()
-                    .with_memory()
-                    .with_cpu(),
+                sysinfo::ProcessRefreshKind::nothing().with_memory().with_cpu(),
             );
             let p = self.sys.process(self.pid).expect("own process");
             (p.memory(), p.cpu_usage(), p.accumulated_cpu_time())
@@ -185,10 +178,7 @@ mod probe {
             let size = widget.outer_size();
             let margin = (MARGIN * scale).round() as i32;
             let (x, y) = (pos.x - margin, pos.y - margin);
-            let (w, h) = (
-                size.width as i32 + 2 * margin,
-                size.height as i32 + 2 * margin,
-            );
+            let (w, h) = (size.width as i32 + 2 * margin, size.height as i32 + 2 * margin);
 
             self.report.insert("scale_factor".into(), scale.into());
             self.report.insert(
@@ -223,31 +213,19 @@ mod probe {
             let capture_valid = dist(control, BACKDROP) < 90.0;
             let corner_transparent = dist(corner, control) < 30.0;
             let center_translucent = dist(center, expected_blend) + 10.0 < dist(center, CARD);
+            self.report.insert("control_rgb".into(), serde_json::json!(control));
+            self.report.insert("corner_rgb".into(), serde_json::json!(corner));
+            self.report.insert("center_rgb".into(), serde_json::json!(center));
             self.report
-                .insert("control_rgb".into(), serde_json::json!(control));
+                .insert("expected_blend_rgb".into(), serde_json::json!(expected_blend));
+            self.report.insert("capture_valid".into(), capture_valid.into());
             self.report
-                .insert("corner_rgb".into(), serde_json::json!(corner));
-            self.report
-                .insert("center_rgb".into(), serde_json::json!(center));
-            self.report.insert(
-                "expected_blend_rgb".into(),
-                serde_json::json!(expected_blend),
-            );
-            self.report
-                .insert("capture_valid".into(), capture_valid.into());
-            self.report.insert(
-                "rounded_corners_transparent".into(),
-                corner_transparent.into(),
-            );
-            self.report
-                .insert("body_translucent".into(), center_translucent.into());
+                .insert("rounded_corners_transparent".into(), corner_transparent.into());
+            self.report.insert("body_translucent".into(), center_translucent.into());
 
-            let path = self
-                .out_dir
-                .join(format!("probe-{}.png", self.presenter.name()));
+            let path = self.out_dir.join(format!("probe-{}.png", self.presenter.name()));
             if let Err(e) = shot.save_png(&path) {
-                self.report
-                    .insert("save_error".into(), e.to_string().into());
+                self.report.insert("save_error".into(), e.to_string().into());
             }
         }
     }
@@ -311,9 +289,7 @@ mod probe {
         fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
             match event {
                 WindowEvent::CloseRequested => el.exit(),
-                WindowEvent::RedrawRequested
-                | WindowEvent::Resized(_)
-                | WindowEvent::ScaleFactorChanged { .. } => {
+                WindowEvent::RedrawRequested | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                     if self.widget.as_ref().is_some_and(|w| w.id() == id) {
                         self.present_widget();
                     } else if let Some((bw, bs)) = self.backdrop.as_mut() {
@@ -334,12 +310,9 @@ mod probe {
                 Phase::Settling => {
                     self.capture_and_check();
                     let (rss, _, cpu_ms) = self.sample_process();
-                    self.report
-                        .insert("rss_after_settle_bytes".into(), rss.into());
-                    self.report
-                        .insert("cpu_ms_at_idle_start".into(), cpu_ms.into());
-                    self.report
-                        .insert("redraws_before_idle".into(), self.redraws.into());
+                    self.report.insert("rss_after_settle_bytes".into(), rss.into());
+                    self.report.insert("cpu_ms_at_idle_start".into(), cpu_ms.into());
+                    self.report.insert("redraws_before_idle".into(), self.redraws.into());
                     self.phase = Phase::Idle;
                     self.deadline = Instant::now() + self.idle;
                     el.set_control_flow(ControlFlow::WaitUntil(self.deadline));
@@ -348,26 +321,16 @@ mod probe {
                     let (rss, cpu_pct, cpu_ms) = self.sample_process();
                     let start_ms = self.report["cpu_ms_at_idle_start"].as_u64().unwrap_or(0);
                     let idle_ms = self.idle.as_millis() as f64;
-                    let cores = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(1) as f64;
+                    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
                     let used = cpu_ms.saturating_sub(start_ms) as f64;
+                    self.report.insert("rss_after_idle_bytes".into(), rss.into());
+                    self.report.insert("idle_secs".into(), self.idle.as_secs().into());
+                    self.report.insert("idle_cpu_ms".into(), (used as u64).into());
                     self.report
-                        .insert("rss_after_idle_bytes".into(), rss.into());
+                        .insert("idle_cpu_pct_one_core".into(), (100.0 * used / idle_ms).into());
                     self.report
-                        .insert("idle_secs".into(), self.idle.as_secs().into());
-                    self.report
-                        .insert("idle_cpu_ms".into(), (used as u64).into());
-                    self.report.insert(
-                        "idle_cpu_pct_one_core".into(),
-                        (100.0 * used / idle_ms).into(),
-                    );
-                    self.report.insert(
-                        "idle_cpu_pct_total".into(),
-                        (100.0 * used / idle_ms / cores).into(),
-                    );
-                    self.report
-                        .insert("sysinfo_cpu_pct".into(), (cpu_pct as f64).into());
+                        .insert("idle_cpu_pct_total".into(), (100.0 * used / idle_ms / cores).into());
+                    self.report.insert("sysinfo_cpu_pct".into(), (cpu_pct as f64).into());
                     self.phase = Phase::Done;
                     el.exit();
                 }
@@ -384,26 +347,9 @@ mod probe {
             ..Paint::default()
         };
         let card = rounded_rect(0.0, 0.0, w as f32, h as f32, RADIUS * scale);
-        paint.set_color(Color::from_rgba8(
-            CARD[0],
-            CARD[1],
-            CARD[2],
-            (CARD_ALPHA * 255.0) as u8,
-        ));
-        pm.fill_path(
-            &card,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-        let bar = rounded_rect(
-            24.0 * scale,
-            150.0 * scale,
-            220.0 * scale,
-            10.0 * scale,
-            5.0 * scale,
-        );
+        paint.set_color(Color::from_rgba8(CARD[0], CARD[1], CARD[2], (CARD_ALPHA * 255.0) as u8));
+        pm.fill_path(&card, &paint, FillRule::Winding, Transform::identity(), None);
+        let bar = rounded_rect(24.0 * scale, 150.0 * scale, 220.0 * scale, 10.0 * scale, 5.0 * scale);
         paint.set_color(Color::from_rgba8(255, 132, 74, 255));
         pm.fill_path(&bar, &paint, FillRule::Winding, Transform::identity(), None);
         if let Some(dot) = PathBuilder::from_circle(34.0 * scale, 40.0 * scale, 6.0 * scale) {
@@ -415,12 +361,7 @@ mod probe {
 
     fn solid_pixmap(size: PhysicalSize<u32>) -> Pixmap {
         let mut pm = Pixmap::new(size.width.max(1), size.height.max(1)).expect("pixmap");
-        pm.fill(Color::from_rgba8(
-            BACKDROP[0],
-            BACKDROP[1],
-            BACKDROP[2],
-            255,
-        ));
+        pm.fill(Color::from_rgba8(BACKDROP[0], BACKDROP[1], BACKDROP[2], 255));
         pm
     }
 
@@ -444,23 +385,14 @@ mod probe {
     /// Writes the pixmap into a softbuffer surface. With `with_alpha` it puts the
     /// premultiplied alpha in the top byte, against softbuffer's documented
     /// `0x00RRGGBB` format, to check whether any backend honours it.
-    fn present_softbuffer(
-        surface: &mut Surface,
-        size: PhysicalSize<u32>,
-        pm: &Pixmap,
-        with_alpha: bool,
-    ) {
+    fn present_softbuffer(surface: &mut Surface, size: PhysicalSize<u32>, pm: &Pixmap, with_alpha: bool) {
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return;
         };
         surface.resize(w, h).expect("resize");
         let mut buf = surface.buffer_mut().expect("buffer");
         for (dst, src) in buf.iter_mut().zip(pm.pixels()) {
-            let a = if with_alpha {
-                (src.alpha() as u32) << 24
-            } else {
-                0
-            };
+            let a = if with_alpha { (src.alpha() as u32) << 24 } else { 0 };
             *dst = a | (src.red() as u32) << 16 | (src.green() as u32) << 8 | src.blue() as u32;
         }
         buf.present().expect("present");
@@ -509,8 +441,8 @@ mod probe {
                         ..Default::default()
                     };
                     let mut bits: *mut c_void = std::ptr::null_mut();
-                    let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                        .expect("CreateDIBSection");
+                    let bmp =
+                        CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).expect("CreateDIBSection");
                     let old = SelectObject(dc, bmp.into());
                     Dib {
                         dc,
@@ -600,9 +532,7 @@ mod probe {
         use super::*;
         use objc2::AllocAnyThread;
         use objc2::runtime::AnyObject;
-        use objc2_app_kit::{
-            NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage, NSView,
-        };
+        use objc2_app_kit::{NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage, NSView};
         use objc2_foundation::NSSize;
 
         pub fn present(window: &Window, pm: &Pixmap) {

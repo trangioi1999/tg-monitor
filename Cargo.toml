@@ -2,9 +2,27 @@
 name = "rust-ai-monitor"
 version = "0.1.0"
 edition = "2024"
+description = "Lightweight native desktop widget that monitors AI coding agents and their usage"
+license = "MIT"
+default-run = "ai-monitor"
+
+[[bin]]
+name = "ai-monitor"
+path = "src/main.rs"
+
+[lib]
+name = "ai_monitor"
+path = "src/lib.rs"
+
+[features]
+default = ["history"]
+# Usage history in SQLite. Needs a C toolchain for the target (bundled SQLite).
+history = ["dep:rusqlite"]
 
 [dependencies]
 ab_glyph = "0.2.33"
+memmap2 = "0.9.12"
+rusqlite = { version = "0.44.0", features = ["bundled"], optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
@@ -12,21 +30,38 @@ tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std"] }
 
-[target."cfg(windows)".dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Controls", "Win32_System_LibraryLoader"] }
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+global-hotkey = "0.11"
+tray-icon = "0.28"
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Shell",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-dispatch2 = "0.3.1"
+libc = "0.2.191"
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3.2"
 objc2-quartz-core = "0.3"
 
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-global-hotkey = "0.11"
-tray-icon = "0.28"
-
 [dev-dependencies]
 softbuffer = "0.4"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
 winit = "0.30"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

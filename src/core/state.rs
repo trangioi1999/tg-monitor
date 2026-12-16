@@ -1,0 +1,240 @@
+//! Normalized, OS-independent data model shared by providers, scheduler and UI.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+/// Stable provider identifier, used in settings and history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ProviderId {
+    Claude,
+    Kiro,
+    Codex,
+    Gemini,
+}
+
+impl ProviderId {
+    pub const ALL: [ProviderId; 4] = [
+        ProviderId::Claude,
+        ProviderId::Kiro,
+        ProviderId::Codex,
+        ProviderId::Gemini,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            ProviderId::Claude => "claude",
+            ProviderId::Kiro => "kiro",
+            ProviderId::Codex => "codex",
+            ProviderId::Gemini => "gemini",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<ProviderId> {
+        ProviderId::ALL.into_iter().find(|p| p.key() == key)
+    }
+}
+
+/// Local process activity. This is about running processes, never about account usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Activity {
+    pub active_sessions: u32,
+}
+
+impl Activity {
+    pub fn is_running(&self) -> bool {
+        self.active_sessions > 0
+    }
+}
+
+/// Length of an account usage window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsagePeriod {
+    FiveHours,
+    Weekly,
+    Daily,
+    Monthly,
+    Other,
+}
+
+/// Where a usage figure came from, so the UI can say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageSource {
+    /// Claude Code's documented statusLine `rate_limits` payload.
+    ClaudeStatusLine,
+    /// Output of the `kiro-cli` `/usage` command.
+    KiroCli,
+}
+
+/// One account usage window. A percentage is always backed by a real source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageWindow {
+    pub label: &'static str,
+    pub period: UsagePeriod,
+    pub used: Option<f64>,
+    pub limit: Option<f64>,
+    /// 0–100. It can go above 100 when a provider reports overage.
+    pub percentage: f64,
+    pub resets_at: Option<SystemTime>,
+    /// Reset text from the source when no exact instant is known (e.g. "01/01").
+    pub reset_label: Option<String>,
+    pub source: UsageSource,
+}
+
+impl UsageWindow {
+    /// Uses `used / limit` when both are known and the limit is positive.
+    /// Returns `None` otherwise, so no percentage is ever made up.
+    pub fn percentage_of(used: f64, limit: f64) -> Option<f64> {
+        (limit > 0.0 && used.is_finite() && limit.is_finite() && used >= 0.0).then(|| used / limit * 100.0)
+    }
+
+    /// The window has ended, so its figure no longer describes the current period.
+    pub fn is_expired(&self, now: SystemTime) -> bool {
+        self.resets_at.is_some_and(|r| r <= now)
+    }
+}
+
+/// Account usage state of a provider.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum UsageState {
+    /// Not attempted yet.
+    #[default]
+    NotChecked,
+    /// Real data could not be obtained. The string says why, for the user.
+    Unavailable(String),
+    Available {
+        windows: Vec<UsageWindow>,
+        /// When the source produced the data (not when we read it).
+        as_of: SystemTime,
+        /// Plan or account label when the source gives one (e.g. "KIRO PRO").
+        plan: Option<String>,
+        /// Extra detail lines for the tooltip (e.g. bonus credits).
+        notes: Vec<String>,
+    },
+}
+
+impl UsageState {
+    pub fn windows(&self) -> &[UsageWindow] {
+        match self {
+            UsageState::Available { windows, .. } => windows,
+            _ => &[],
+        }
+    }
+
+    /// The window the UI headlines: the first one in provider order.
+    pub fn primary(&self) -> Option<&UsageWindow> {
+        self.windows().first()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderStatus {
+    pub id: ProviderId,
+    pub display_name: &'static str,
+    pub activity: Activity,
+    pub usage: UsageState,
+    /// Last time the usage source was checked successfully or not.
+    pub last_updated: Option<SystemTime>,
+}
+
+/// Resource usage of this application.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SelfMetrics {
+    /// Physical memory attributed to the process: the working set on Windows,
+    /// the phys footprint on macOS (what Activity Monitor shows).
+    pub memory_bytes: u64,
+    /// CPU over the last interval, normalized to all cores (0–100).
+    pub cpu_percent: f32,
+}
+
+/// Everything the UI needs, produced by the monitor worker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub providers: Vec<ProviderStatus>,
+    pub metrics: SelfMetrics,
+    pub taken_at: SystemTime,
+    /// Duration of the last process scan, for diagnostics and the bench report.
+    pub scan_duration: Duration,
+}
+
+impl Snapshot {
+    pub fn empty(providers: Vec<ProviderStatus>) -> Snapshot {
+        Snapshot {
+            providers,
+            metrics: SelfMetrics::default(),
+            taken_at: SystemTime::now(),
+            scan_duration: Duration::ZERO,
+        }
+    }
+
+    pub fn total_active(&self) -> u32 {
+        self.providers.iter().map(|p| p.activity.active_sessions).sum()
+    }
+
+    pub fn provider(&self, id: ProviderId) -> Option<&ProviderStatus> {
+        self.providers.iter().find(|p| p.id == id)
+    }
+}
+
+pub type SharedSnapshot = Arc<Snapshot>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentage_requires_positive_limit() {
+        assert_eq!(UsageWindow::percentage_of(25.0, 50.0), Some(50.0));
+        assert_eq!(UsageWindow::percentage_of(0.0, 50.0), Some(0.0));
+        assert_eq!(UsageWindow::percentage_of(10.0, 0.0), None);
+        assert_eq!(UsageWindow::percentage_of(-1.0, 10.0), None);
+        assert_eq!(UsageWindow::percentage_of(f64::NAN, 10.0), None);
+        // Overage is reported, not clamped.
+        assert_eq!(UsageWindow::percentage_of(60.0, 50.0), Some(120.0));
+    }
+
+    #[test]
+    fn provider_keys_round_trip() {
+        for id in ProviderId::ALL {
+            assert_eq!(ProviderId::from_key(id.key()), Some(id));
+        }
+        assert_eq!(ProviderId::from_key("nope"), None);
+    }
+
+    #[test]
+    fn expired_window() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let mut w = UsageWindow {
+            label: "5-hour",
+            period: UsagePeriod::FiveHours,
+            used: None,
+            limit: None,
+            percentage: 10.0,
+            resets_at: Some(now - Duration::from_secs(1)),
+            reset_label: None,
+            source: UsageSource::ClaudeStatusLine,
+        };
+        assert!(w.is_expired(now));
+        w.resets_at = Some(now + Duration::from_secs(1));
+        assert!(!w.is_expired(now));
+        w.resets_at = None;
+        assert!(!w.is_expired(now));
+    }
+
+    #[test]
+    fn total_active_sums_sessions() {
+        let mk = |id, n| ProviderStatus {
+            id,
+            display_name: "x",
+            activity: Activity { active_sessions: n },
+            usage: UsageState::NotChecked,
+            last_updated: None,
+        };
+        let s = Snapshot::empty(vec![
+            mk(ProviderId::Claude, 2),
+            mk(ProviderId::Kiro, 1),
+            mk(ProviderId::Codex, 0),
+        ]);
+        assert_eq!(s.total_active(), 3);
+        assert!(!s.provider(ProviderId::Codex).unwrap().activity.is_running());
+    }
+}

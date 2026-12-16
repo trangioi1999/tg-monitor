@@ -1,0 +1,298 @@
+//! The monitor worker: one background thread that scans processes, polls usage
+//! sources, and publishes a snapshot when something changed.
+//!
+//! The thread sleeps on a bounded command channel between ticks, so it costs
+//! nothing between them, and shutdown is immediate.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
+
+use super::config::Settings;
+use super::state::{Activity, ProviderStatus, SharedSnapshot, Snapshot, UsageState};
+use crate::monitor::scanner::ProcessScanner;
+use crate::providers::{Provider, UsageContext, registry};
+use crate::storage::history::History;
+
+pub enum WorkerCommand {
+    RefreshNow,
+    UpdateSettings(Box<Settings>),
+    Shutdown,
+}
+
+/// Receives snapshots on the worker thread and forwards them to the UI.
+pub trait SnapshotSink: Send + 'static {
+    /// Returns false when the UI is gone and the worker should stop.
+    fn publish(&self, snapshot: SharedSnapshot) -> bool;
+}
+
+pub struct Worker {
+    tx: SyncSender<WorkerCommand>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// How often to poll a provider that has work in flight (a CLI query).
+const BUSY_POLL: Duration = Duration::from_millis(250);
+
+impl Worker {
+    pub fn spawn<S: SnapshotSink>(settings: Settings, data_dir: PathBuf, sink: S) -> Worker {
+        let (tx, rx) = sync_channel(8);
+        let handle = std::thread::Builder::new()
+            .name("monitor".into())
+            .stack_size(512 * 1024)
+            .spawn(move || run(settings, data_dir, sink, rx))
+            .expect("spawn monitor thread");
+        Worker {
+            tx,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn send(&self, cmd: WorkerCommand) {
+        // A full queue means a refresh is already pending. Dropping the command is fine.
+        let _ = self.tx.try_send(cmd);
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.tx.send(WorkerCommand::Shutdown);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub fn initial_statuses(settings: &Settings) -> Vec<ProviderStatus> {
+    registry()
+        .iter()
+        .map(|p| p.descriptor())
+        .filter(|d| !settings.provider(d.id).disabled)
+        .map(|d| ProviderStatus {
+            id: d.id,
+            display_name: d.display_name,
+            activity: Activity::default(),
+            usage: UsageState::NotChecked,
+            last_updated: None,
+        })
+        .collect()
+}
+
+struct Monitor {
+    settings: Settings,
+    data_dir: PathBuf,
+    scanner: Option<ProcessScanner>,
+    providers: Vec<Box<dyn Provider>>,
+    statuses: Vec<ProviderStatus>,
+    history: History,
+    metrics: super::state::SelfMetrics,
+    next_scan: Instant,
+}
+
+impl Monitor {
+    fn new(settings: Settings, data_dir: PathBuf) -> Monitor {
+        let history = if settings.record_history {
+            History::open(&data_dir.join("history.db"))
+        } else {
+            History::disabled()
+        };
+        let providers = registry();
+        let statuses = providers
+            .iter()
+            .map(|p| ProviderStatus {
+                id: p.descriptor().id,
+                display_name: p.descriptor().display_name,
+                activity: Activity::default(),
+                usage: UsageState::NotChecked,
+                last_updated: None,
+            })
+            .collect();
+        Monitor {
+            settings,
+            data_dir,
+            scanner: ProcessScanner::new(),
+            providers,
+            statuses,
+            history,
+            metrics: Default::default(),
+            next_scan: Instant::now(),
+        }
+    }
+
+    fn scan(&mut self) {
+        let Some(scanner) = self.scanner.as_mut() else { return };
+        let table = scanner.scan();
+        let me = scanner.self_pid();
+        for (provider, status) in self.providers.iter().zip(self.statuses.iter_mut()) {
+            let d = provider.descriptor();
+            let extra = &self.settings.provider(d.id).extra_process_names;
+            status.activity.active_sessions = table.count_sessions(|p| d.rules.matches(p, extra), Some(me));
+        }
+        self.metrics = scanner.self_metrics();
+    }
+
+    fn poll_usage(&mut self) {
+        let now = SystemTime::now();
+        for (provider, status) in self.providers.iter_mut().zip(self.statuses.iter_mut()) {
+            let ps = self.settings.provider(status.id);
+            if ps.disabled {
+                continue;
+            }
+            let ctx = UsageContext {
+                now,
+                data_dir: &self.data_dir,
+                refresh_interval: Duration::from_secs(self.settings.usage_refresh_secs),
+                cli_path: ps.cli_path.as_deref(),
+                running: status.activity.is_running(),
+            };
+            if let Some(state) = provider.poll_usage(&ctx) {
+                if let UsageState::Available { windows, as_of, .. } = &state
+                    && status.usage.windows() != windows.as_slice()
+                {
+                    self.history.record(status.id, *as_of, windows);
+                }
+                status.usage = state;
+                status.last_updated = Some(now);
+            }
+        }
+    }
+
+    fn snapshot(&self, scan_duration: Duration) -> Snapshot {
+        Snapshot {
+            providers: self
+                .statuses
+                .iter()
+                .filter(|s| !self.settings.provider(s.id).disabled)
+                .cloned()
+                .collect(),
+            metrics: self.metrics,
+            taken_at: SystemTime::now(),
+            scan_duration,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.providers.iter().any(|p| p.is_busy())
+    }
+}
+
+fn minute_of(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 60)
+        .unwrap_or(0)
+}
+
+fn run<S: SnapshotSink>(settings: Settings, data_dir: PathBuf, sink: S, rx: Receiver<WorkerCommand>) {
+    let mut m = Monitor::new(settings, data_dir);
+    let mut last: Option<Snapshot> = None;
+    loop {
+        let now = Instant::now();
+        if now >= m.next_scan {
+            m.scan();
+            m.next_scan = now + Duration::from_secs(m.settings.process_scan_secs);
+        }
+        m.poll_usage();
+
+        let scan_duration = m.scanner.as_ref().map(|s| s.last_scan).unwrap_or_default();
+        let snap = m.snapshot(scan_duration);
+        // Publish on content change, and once a minute so reset countdowns stay current.
+        let changed = last.as_ref().is_none_or(|l| {
+            l.providers != snap.providers
+                || l.metrics != snap.metrics
+                || minute_of(l.taken_at) != minute_of(snap.taken_at)
+        });
+        if changed {
+            if !sink.publish(Arc::new(snap.clone())) {
+                break;
+            }
+            last = Some(snap);
+        }
+
+        let mut wait = m.next_scan.saturating_duration_since(Instant::now());
+        if m.busy() {
+            wait = wait.min(BUSY_POLL);
+        }
+        match rx.recv_timeout(wait) {
+            Ok(WorkerCommand::RefreshNow) => {
+                m.providers.iter_mut().for_each(|p| p.request_refresh());
+                m.next_scan = Instant::now();
+            }
+            Ok(WorkerCommand::UpdateSettings(s)) => {
+                if s.record_history && !m.history.is_enabled() {
+                    m.history = History::open(&m.data_dir.join("history.db"));
+                } else if !s.record_history {
+                    m.history = History::disabled();
+                }
+                m.settings = *s;
+                m.next_scan = Instant::now();
+            }
+            Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    m.providers.iter_mut().for_each(|p| p.shutdown());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct Collect(Arc<Mutex<Vec<SharedSnapshot>>>);
+    impl SnapshotSink for Collect {
+        fn publish(&self, s: SharedSnapshot) -> bool {
+            self.0.lock().unwrap().push(s);
+            true
+        }
+    }
+
+    #[test]
+    fn worker_publishes_and_shuts_down_promptly() {
+        let dir = std::env::temp_dir().join(format!("ai-monitor-worker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let settings = Settings {
+            record_history: false,
+            kiro: crate::core::config::ProviderSettings {
+                cli_path: Some("/nonexistent/kiro-cli".into()),
+                ..Default::default()
+            },
+            gemini: crate::core::config::ProviderSettings {
+                disabled: true,
+                ..Default::default()
+            },
+            ..Settings::default()
+        };
+        let mut w = Worker::spawn(settings, dir.clone(), Collect(got.clone()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while got.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "no snapshot published");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let start = Instant::now();
+        w.shutdown();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "shutdown must not wait for the next tick"
+        );
+
+        let snap = got.lock().unwrap().last().unwrap().clone();
+        assert!(
+            snap.provider(crate::core::state::ProviderId::Gemini).is_none(),
+            "disabled providers are hidden"
+        );
+        let claude = snap.provider(crate::core::state::ProviderId::Claude).unwrap();
+        assert!(
+            matches!(claude.usage, UsageState::Unavailable(_)),
+            "no bridge file means Unavailable, never a number"
+        );
+        assert!(snap.metrics.memory_bytes > 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+}

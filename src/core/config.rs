@@ -1,0 +1,157 @@
+//! User settings. Serialized as JSON by `storage::settings`.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMode {
+    #[default]
+    Expanded,
+    Compact,
+}
+
+impl WindowMode {
+    pub fn toggled(self) -> WindowMode {
+        match self {
+            WindowMode::Expanded => WindowMode::Compact,
+            WindowMode::Compact => WindowMode::Expanded,
+        }
+    }
+}
+
+/// Saved top-left window position in physical pixels of the virtual desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Per-provider user settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ProviderSettings {
+    /// Hide the provider entirely.
+    pub disabled: bool,
+    /// Extra executable names (without `.exe`) to treat as this provider's sessions.
+    pub extra_process_names: Vec<String>,
+    /// Explicit CLI path used for usage queries (e.g. `kiro-cli`), when it is not on PATH.
+    pub cli_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub mode: WindowMode,
+    pub position: Option<SavedPosition>,
+    pub always_on_top: bool,
+    pub click_through: bool,
+    pub visible: bool,
+    pub launch_at_login: bool,
+    /// Widget size multiplier on top of the display scale (the "resize" control).
+    pub ui_scale: f32,
+    /// Seconds between process scans (clamped to 1–60).
+    pub process_scan_secs: u64,
+    /// Seconds between usage refreshes for providers that run a CLI (clamped to 60–3600).
+    pub usage_refresh_secs: u64,
+    /// Provider whose icon and headline percentage the compact pill shows.
+    pub primary_provider: String,
+    /// Keep usage history in SQLite (when built with the `history` feature).
+    pub record_history: bool,
+    pub claude: ProviderSettings,
+    pub kiro: ProviderSettings,
+    pub codex: ProviderSettings,
+    pub gemini: ProviderSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            mode: WindowMode::Expanded,
+            position: None,
+            always_on_top: true,
+            click_through: false,
+            visible: true,
+            launch_at_login: false,
+            ui_scale: 1.0,
+            process_scan_secs: 3,
+            usage_refresh_secs: 300,
+            primary_provider: "claude".into(),
+            record_history: true,
+            claude: ProviderSettings::default(),
+            kiro: ProviderSettings::default(),
+            codex: ProviderSettings::default(),
+            gemini: ProviderSettings::default(),
+        }
+    }
+}
+
+impl Settings {
+    /// Clamps values that would make the app misbehave (e.g. a 0 s scan loop).
+    pub fn sanitized(mut self) -> Settings {
+        self.process_scan_secs = self.process_scan_secs.clamp(1, 60);
+        self.usage_refresh_secs = self.usage_refresh_secs.clamp(60, 3600);
+        self.ui_scale = if self.ui_scale.is_finite() {
+            self.ui_scale.clamp(0.75, 1.5)
+        } else {
+            1.0
+        };
+        if crate::core::state::ProviderId::from_key(&self.primary_provider).is_none() {
+            self.primary_provider = "claude".into();
+        }
+        self
+    }
+
+    pub fn provider(&self, id: crate::core::state::ProviderId) -> &ProviderSettings {
+        use crate::core::state::ProviderId::*;
+        match id {
+            Claude => &self.claude,
+            Kiro => &self.kiro,
+            Codex => &self.codex,
+            Gemini => &self.gemini,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_follow_spec() {
+        let s = Settings::default();
+        assert_eq!(s.process_scan_secs, 3);
+        assert!((120..=300).contains(&s.usage_refresh_secs));
+        assert!(s.always_on_top);
+        assert!(!s.click_through);
+    }
+
+    #[test]
+    fn sanitize_clamps_intervals_and_provider() {
+        let s = Settings {
+            process_scan_secs: 0,
+            usage_refresh_secs: 5,
+            primary_provider: "bogus".into(),
+            ui_scale: 9.0,
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(s.ui_scale, 1.5);
+        assert_eq!(s.process_scan_secs, 1);
+        assert_eq!(s.usage_refresh_secs, 60);
+        assert_eq!(s.primary_provider, "claude");
+    }
+
+    #[test]
+    fn partial_json_uses_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"mode":"compact","position":{"x":-1200,"y":40}}"#).unwrap();
+        assert_eq!(s.mode, WindowMode::Compact);
+        assert_eq!(s.position, Some(SavedPosition { x: -1200, y: 40 }));
+        assert_eq!(s.process_scan_secs, 3);
+    }
+
+    #[test]
+    fn mode_toggle() {
+        assert_eq!(WindowMode::Expanded.toggled(), WindowMode::Compact);
+        assert_eq!(WindowMode::Compact.toggled(), WindowMode::Expanded);
+    }
+}
