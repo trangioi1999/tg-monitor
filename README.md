@@ -102,6 +102,13 @@ the widget shows Unavailable instead of guessing.
   It never captures prompts or other arguments, and never reads source files.
 - No passwords or tokens are stored or logged.
 
+## Troubleshooting
+
+`ai-monitor --scan` prints the agent processes it detects as JSON: the session count per
+provider, plus each matched process's pid, parent, name and executable path. Use it to
+check detection on your machine. If an agent is installed somewhere unusual, add its process name to
+`extra_process_names` for that provider in `settings.json`.
+
 ## Data folder
 
 | OS | Path |

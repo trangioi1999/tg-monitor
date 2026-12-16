@@ -92,15 +92,18 @@ jobs:
           "$BIN" --bench 25
           mv bench.json bench-compact.json
 
-      # A real Claude Code process (npm package), kept alive waiting on stdin, must be
-      # counted as exactly one session. It is not signed in and sends no prompt.
+      # A real Claude Code process (npm package) must be counted as one session, with
+      # its child processes not double-counted. `claude mcp serve` stays alive waiting
+      # on stdin without signing in or sending anything; `claude -p` would exit at once.
       - name: Session detection (real Claude Code process)
         timeout-minutes: 5
         run: |
           npm install -g --silent @anthropic-ai/claude-code
           export AI_MONITOR_DATA_DIR="$RUNNER_TEMP/bench-data"
-          (sleep 45 | claude -p > /dev/null 2>&1 &)
+          (sleep 60 | claude mcp serve > /dev/null 2>&1 &)
           sleep 8
+          "$BIN" --scan > scan.json
+          echo "::notice title=scan-${{ matrix.label }}::$(tr -d '\n' < scan.json | cut -c1-3000)"
           "$BIN" --bench 12
           mv bench.json bench-sessions.json
           grep -q '"claude": 1' bench-sessions.json

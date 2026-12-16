@@ -75,6 +75,8 @@ impl ProcessScanner {
             .sys
             .processes()
             .iter()
+            // Linux lists threads as tasks; they are not separate processes.
+            .filter(|(_, p)| p.thread_kind().is_none())
             .map(|(pid, p)| {
                 let name = normalize_name(&p.name().to_string_lossy());
                 let exe = p.exe().map(|e| normalize_path(&e.to_string_lossy()));

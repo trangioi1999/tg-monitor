@@ -15,6 +15,7 @@ USAGE:
     ai-monitor statusline [--chain <command>]
                                   Claude Code statusLine bridge (reads JSON on stdin)
     ai-monitor --bench <secs>     Run the widget, then print resource measurements as JSON
+    ai-monitor --scan             Print detected agent processes and session counts as JSON
     ai-monitor --version
 
 ENVIRONMENT:
@@ -32,6 +33,11 @@ fn main() {
     let data_dir = data_dir();
     match args.first().map(String::as_str) {
         Some("statusline") => std::process::exit(ai_monitor::providers::claude::statusline::run(&data_dir, &args[1..])),
+        Some("--scan") => {
+            let settings = ai_monitor::storage::settings::SettingsStore::new(&data_dir).load();
+            let report = ai_monitor::core::scheduler::scan_report(&settings);
+            println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+        }
         Some("--version" | "-V") => println!("ai-monitor {}", env!("CARGO_PKG_VERSION")),
         Some("--help" | "-h") => print!("{HELP}"),
         _ => {

@@ -239,6 +239,36 @@ fn run<S: SnapshotSink>(settings: Settings, data_dir: PathBuf, sink: S, rx: Rece
     m.providers.iter_mut().for_each(|p| p.shutdown());
 }
 
+/// One process scan, as JSON: sessions per provider and the matched processes
+/// (pid, parent, name, executable path, script path). Used by `ai-monitor --scan`
+/// to check detection rules on a machine. Command-line arguments are not included.
+pub fn scan_report(settings: &Settings) -> serde_json::Value {
+    let Some(mut scanner) = ProcessScanner::new() else {
+        return serde_json::json!({ "error": "process scanning is not supported here" });
+    };
+    let table = scanner.scan();
+    let me = scanner.self_pid();
+    let mut out = serde_json::Map::new();
+    for provider in registry() {
+        let d = provider.descriptor();
+        let extra = &settings.provider(d.id).extra_process_names;
+        let matched: Vec<serde_json::Value> = table
+            .processes
+            .iter()
+            .filter(|p| d.rules.matches(p, extra))
+            .map(|p| serde_json::json!({ "pid": p.pid, "parent": p.parent, "name": p.name, "exe": p.exe, "script": p.script }))
+            .collect();
+        out.insert(
+            d.id.key().to_owned(),
+            serde_json::json!({
+                "sessions": table.count_sessions(|p| d.rules.matches(p, extra), Some(me)),
+                "matched_processes": matched,
+            }),
+        );
+    }
+    serde_json::Value::Object(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
