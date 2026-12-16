@@ -25,6 +25,7 @@ const OAUTH_BETA: &str = "oauth-2025-04-20";
 
 /// Why there is no account usage, worded for the widget.
 pub const NO_SIGN_IN: &str = "Not signed in to Claude Code with a claude.ai account.";
+pub const BLOCKED: &str = "Your network blocks api.anthropic.com (a firewall answered instead).";
 pub const EXPIRED: &str = "Claude sign-in expired. Open Claude Code once to renew it.";
 
 /// What the credential store holds, as far as this module needs it.
@@ -116,6 +117,12 @@ pub fn start(now: SystemTime, claude_version: Option<&str>) -> Result<HttpJob, U
 pub fn finish(resp: http::Response, now: SystemTime) -> UsageState {
     match resp {
         Ok((200, body)) => parse(&body, now),
+        // A web page instead of the API's JSON: a firewall or proxy on this
+        // network answered (for example a company "Application Blocked" page).
+        Ok((code, body)) if code != 200 && body.trim_start().starts_with('<') => {
+            tracing::warn!("Claude usage request: HTTP {code} answered by a web page, not the API");
+            UsageState::Unavailable(BLOCKED.into())
+        }
         Ok((code, body)) => {
             let detail = error_message(&body);
             tracing::warn!("Claude usage request: HTTP {code} {detail}");
@@ -259,5 +266,14 @@ mod tests {
         assert_eq!(user_agent(Some("2.1.348 (Claude Code)")), "claude-code/2.1.348");
         assert_eq!(user_agent(None), "claude-code/2.1.0");
         assert_eq!(user_agent(Some("bad/value")), "claude-code/2.1.0");
+    }
+
+    #[test]
+    fn firewall_pages_are_reported_as_blocked() {
+        let page = "\n<html><head><title>Application Blocked</title></head></html>";
+        assert_eq!(
+            finish(Ok((503, page.into())), SystemTime::now()),
+            UsageState::Unavailable(BLOCKED.into())
+        );
     }
 }

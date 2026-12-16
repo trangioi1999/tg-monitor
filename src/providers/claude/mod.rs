@@ -58,6 +58,8 @@ pub struct ClaudeProvider {
 
 /// Fewest seconds between two account usage requests, whatever the settings say.
 const ACCOUNT_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// After the network blocked the request, wait this long.
+const ACCOUNT_BLOCKED_RETRY: std::time::Duration = std::time::Duration::from_secs(1800);
 /// After "too many requests", wait this long.
 const ACCOUNT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -91,7 +93,10 @@ impl ClaudeProvider {
             self.account_job = None;
             let limited = matches!(resp, Ok((429, _)));
             let state = account::finish(resp, ctx.now);
-            if limited {
+            if state == UsageState::Unavailable(account::BLOCKED.into()) {
+                // A blocked network stays blocked; ask again rarely (Refresh still asks now).
+                self.account_due = now + ACCOUNT_BLOCKED_RETRY;
+            } else if limited {
                 self.account_due = now + ACCOUNT_BACKOFF;
             }
             let changed = self.account.as_ref() != Some(&state);
