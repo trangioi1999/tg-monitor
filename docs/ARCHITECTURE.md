@@ -42,7 +42,42 @@ where alpha handling is unspecified.
 
 ### Measured results
 
-<!-- RESULTS -->
+Run [49715976715](https://github.com/trangioi1999/tg-monitor/actions/runs/49715976715),
+Release builds, scale factor 1.0 on all runners. Expected blend = 85% card
+`(20,26,46)` over magenta = `(55,22,77)`.
+
+| Runner | Presenter | corner px | center px | Rounded/transparent | Translucent | RSS | Idle CPU (10 s) |
+|---|---|---|---|---|---|---|---|
+| Windows x64 | softbuffer | (255,0,255) | (56,22,78) | ✅ | ✅ | 19.7 MB | 0 ms |
+| Windows x64 | **native** | (255,0,255) | (56,22,78) | ✅ | ✅ | 19.5 MB | 0 ms |
+| macOS arm64 | softbuffer | **(0,0,0)** | **(17,22,39)** | ❌ black corners | ❌ opaque | 79.4 MB* | 39 ms |
+| macOS arm64 | **native** | (255,0,255) | (56,22,78) | ✅ | ✅ | 77.3 MB* | 28 ms |
+| macOS x64 | softbuffer | **(0,0,0)** | **(17,22,39)** | ❌ black corners | ❌ opaque | 40.7 MB* | 30 ms |
+| macOS x64 | **native** | (255,2,255) | (56,22,78) | ✅ | ✅ | 40.7 MB* | 67 ms |
+
+\* The macOS figures are process **RSS**, which counts resident pages of shared
+system frameworks (AppKit, CoreAnimation). Activity Monitor shows
+`phys_footprint` instead, and Phase 1 will report that (`task_info(TASK_VM_INFO)`)
+next to a bare-AppKit baseline. The 15–30 MB target cannot be judged on macOS
+from RSS. The probe also keeps an extra backdrop window open.
+
+**Verdict:**
+
+- **winit + softbuffer is rejected.** It works on Windows but fails on both macOS
+  architectures: corners render black and the body is opaque, as the source
+  predicted.
+- **Adopted: winit (windows, events, DPI, monitors) + tiny-skia (drawing) + a
+  thin native presenter per OS.** That means `UpdateLayeredWindow` on Windows
+  and a layer-backed `NSView` on macOS. It passes every check on all three
+  targets. Idle CPU stays near zero with no animation loop (3–6 presents in
+  total, none while idle).
+- On Windows the native presenter is also used instead of softbuffer, so there is
+  one presenting path per OS. It does not rely on winit's DWM blur-behind
+  transparency hack, which winit itself marks as fragile (`FIXME:
+  WM_DWMCOMPOSITIONCHANGED`).
+- winit 0.30 has no API for macOS collection behaviour (Spaces, full-screen),
+  non-activating panels, or Windows `WS_EX_NOACTIVATE`. These get small
+  per-OS calls on the raw handles in `platform/*/window.rs`.
 
 ## 2. Research findings: usage sources
 
@@ -176,7 +211,7 @@ separate fields. One is never derived from the other.
 
 ## 6. Phases
 
-0. **Stack validation** (this step): the probe on real Windows and macOS.
+0. **Stack validation**: done (see §1).
 1. **Native window:** shared renderer + both platform adapters, both modes,
    drag, always-on-top, click-through, tray/menu bar, hotkey, DPI, position
    persistence, real self RAM/CPU.

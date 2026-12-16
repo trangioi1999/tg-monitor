@@ -57,14 +57,6 @@ jobs:
             [ -f "$f" ] || continue
             echo "::notice title=$(basename "$f")::$(tr -d '\n' < "$f")"
           done
-          for f in probe-out/*.png; do
-            [ -f "$f" ] || continue
-            i=0
-            base64 < "$f" | tr -d '\n' | fold -w 60000 | while read -r chunk; do
-              echo "::notice title=$(basename "$f")#$i::$chunk"
-              i=$((i+1))
-            done
-          done
 
       - uses: actions/upload-artifact@v4
         if: always()

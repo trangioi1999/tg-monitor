@@ -5,5 +5,7 @@
 //! validated on real Windows and macOS machines.
 
 fn main() {
-    println!("rust-ai-monitor: stack validation phase; run `cargo run --example stack_probe -- native`");
+    println!(
+        "rust-ai-monitor: stack validation phase; run `cargo run --example stack_probe -- native`"
+    );
 }
