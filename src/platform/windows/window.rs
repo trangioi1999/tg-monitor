@@ -10,8 +10,8 @@ use std::ffi::c_void;
 use ::windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, SIZE, WPARAM};
 use ::windows::Win32::Graphics::Gdi::*;
 use ::windows::Win32::UI::Controls::{
-    TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP,
-    TTS_NOPREFIX, TTTOOLINFOW,
+    ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS,
+    TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::*;
 use ::windows::core::PWSTR;
@@ -155,6 +155,11 @@ impl Presenter {
         unsafe {
             let created = self.tooltip.is_none();
             if created {
+                let icc = INITCOMMONCONTROLSEX {
+                    dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                    dwICC: ICC_WIN95_CLASSES,
+                };
+                let _ = InitCommonControlsEx(&icc);
                 let Ok(tip) = CreateWindowExW(
                     WS_EX_TOPMOST,
                     TOOLTIPS_CLASSW,

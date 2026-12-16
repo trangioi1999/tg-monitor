@@ -183,14 +183,14 @@ separate fields. One is never derived from the other.
 
 | | Windows | macOS |
 |---|---|---|
-| Window | frameless, `WS_EX_TOOLWINDOW` (no taskbar), topmost | borderless, `NSFloatingWindowLevel`, no shadow artefacts |
-| Focus | `WS_EX_NOACTIVATE` | `Accessory` activation policy (no Dock icon, `LSUIElement`) |
+| Window | frameless, `WS_EX_LAYERED` + `WS_EX_TOOLWINDOW` (no taskbar), topmost | borderless, non-opaque, floating level; the shadow follows the alpha shape |
+| Focus | normal activation on click (the popup menu needs the foreground) | `Accessory` activation policy (no Dock icon, `LSUIElement`) |
 | Spaces / full-screen | n/a | `canJoinAllSpaces \| fullScreenAuxiliary \| stationary` |
 | Tray | notification area icon + menu | `NSStatusItem` menu bar extra |
 | DPI | per-monitor v2, `WM_DPICHANGED` | `backingScaleFactor`, display changes |
-| Autostart | `HKCU\…\Run` value | `SMAppService.mainApp` (13+, signed) or LaunchAgent plist fallback |
+| Autostart | `HKCU\…\Run` value | LaunchAgent plist (`~/Library/LaunchAgents/com.rustaimonitor.widget.plist`); `SMAppService` needs a Developer ID build |
 | Config | `%APPDATA%\RustAIMonitor\` | `~/Library/Application Support/RustAIMonitor/` |
-| Click-through | `WS_EX_TRANSPARENT` | `ignoresMouseEvents` |
+| Click-through | winit cursor hit-test off (`WS_EX_TRANSPARENT`) | winit cursor hit-test off (`ignoresMouseEvents`) |
 
 ## 5. Distribution
 
@@ -210,6 +210,10 @@ separate fields. One is never derived from the other.
   - CI can do this once the secrets (`DEVELOPER_ID` cert + notary API key) are configured.
 
 ## 6. Phases
+
+Status: phases 0–4 are implemented. CI (`.github/workflows/ci.yml`) builds, tests,
+packages and benchmarks on all three targets. Not done: Developer ID signing and
+notarization (needs an Apple account), Authenticode signing.
 
 0. **Stack validation**: done (see §1).
 1. **Native window:** shared renderer + both platform adapters, both modes,
