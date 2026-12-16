@@ -105,3 +105,47 @@ pub fn font_specs() -> (Vec<FontSpec>, Vec<FontSpec>) {
         vec![f("seguisb.ttf"), f("segoeuib.ttf"), f("arialbd.ttf")],
     )
 }
+
+/// A Yes/No question. Returns true for Yes.
+pub fn confirm(title: &str, message: &str, _ok_label: &str) -> bool {
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    };
+    // SAFETY: valid strings; the call blocks until the user answers.
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            &HSTRING::from(title),
+            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+        ) == IDYES
+    }
+}
+
+/// An information or error message with an OK button.
+pub fn alert(title: &str, message: &str) {
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
+    };
+    // SAFETY: valid strings.
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            &HSTRING::from(title),
+            MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
+        );
+    }
+}
+
+/// Runs an interactive command (e.g. `kiro-cli login`) in its own console window,
+/// which closes when the command ends.
+pub fn run_in_terminal(program: &Path, args: &[&str], _data_dir: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    std::process::Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .map(|_| ())
+}

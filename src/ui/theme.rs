@@ -31,18 +31,18 @@ pub const TRACK: Rgba = Rgba(255, 255, 255, 30);
 pub const HOVER: Rgba = Rgba(255, 255, 255, 26);
 pub const CHIP: Rgba = Rgba(255, 255, 255, 22);
 
-pub const CLAUDE: Rgba = Rgba::rgb(241, 120, 75);
-pub const CLAUDE_LIGHT: Rgba = Rgba::rgb(250, 152, 104);
-pub const KIRO: Rgba = Rgba::rgb(66, 140, 245);
-pub const CODEX: Rgba = Rgba::rgb(236, 238, 244);
-pub const GEMINI: Rgba = Rgba::rgb(138, 180, 248);
+// Brand colours (bars and accents use a slightly lighter tone on the dark background).
+pub const CLAUDE: Rgba = Rgba::rgb(217, 119, 87);
+pub const KIRO: Rgba = Rgba::rgb(157, 100, 255);
+pub const CODEX: Rgba = Rgba::rgb(122, 157, 255);
+pub const GEMINI: Rgba = Rgba::rgb(49, 134, 255);
 pub const LOGO: Rgba = Rgba::rgb(236, 240, 250);
 
 /// Logical sizes (scaled by the DPI factor at render time).
-pub const EXPANDED_WIDTH: f32 = 400.0;
-pub const COMPACT_MIN_WIDTH: f32 = 200.0;
-pub const COMPACT_HEIGHT: f32 = 46.0;
-pub const RADIUS: f32 = 18.0;
+pub const EXPANDED_WIDTH: f32 = 296.0;
+pub const COMPACT_MIN_WIDTH: f32 = 120.0;
+pub const COMPACT_HEIGHT: f32 = 32.0;
+pub const RADIUS: f32 = 12.0;
 
 /// Bar colour by fill level: the provider accent, amber when high, red at the limit.
 pub fn bar_color(accent: Rgba, percentage: f64) -> Rgba {

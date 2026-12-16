@@ -43,6 +43,8 @@ impl SnapshotSink for ProxySink {
 }
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
+/// Kiro CLI installation guide, opened by the row's Get CLI button.
+const KIRO_CLI_DOCS: &str = "https://kiro.dev/docs/cli/";
 const BENCH_WARMUP: Duration = Duration::from_secs(6);
 const SCREEN_MARGIN: f64 = 24.0;
 
@@ -201,7 +203,9 @@ impl Shell {
 
     fn sync_menu(&self) {
         if let Some(m) = &self.menu {
-            m.sync(&self.settings, self.visible);
+            let connected = crate::providers::claude::connect::settings_path()
+                .is_some_and(|p| crate::providers::claude::connect::is_connected(&p));
+            m.sync(&self.settings, self.visible, connected);
         }
     }
 
@@ -291,7 +295,7 @@ impl Shell {
                 self.controller.drag_finished();
             }
             Action::SetMode(m) => self.set_mode(m),
-            Action::Hide => self.set_visible(false),
+            Action::Setup(id) => self.run_setup(id),
             Action::ShowSettingsMenu => {
                 if let (Some(w), Some(m)) = (&self.window, &self.menu) {
                     window::show_context_menu(w, &m.menu);
@@ -340,7 +344,7 @@ impl Shell {
                     w.send(WorkerCommand::RefreshNow);
                 }
             }
-            MenuCommand::ClaudeSetup => self.open_claude_setup(),
+            MenuCommand::ClaudeSetup => self.toggle_claude_connection(),
             MenuCommand::OpenDataFolder => system::open_path(&self.data_dir),
             MenuCommand::Quit => {
                 self.save_now();
@@ -350,6 +354,90 @@ impl Shell {
         }
         self.sync_menu();
         self.schedule_save();
+    }
+
+    fn refresh_usage(&self) {
+        if let Some(w) = &self.worker {
+            w.send(WorkerCommand::RefreshNow);
+        }
+    }
+
+    /// The button on a provider's row: Connect (Claude), Get CLI / Sign in (Kiro).
+    fn run_setup(&mut self, id: crate::core::state::ProviderId) {
+        use crate::core::state::SetupAction;
+        let Some(action) = self.snapshot.provider(id).and_then(|p| p.setup) else {
+            return;
+        };
+        match action {
+            SetupAction::ConnectClaude => self.connect_claude(),
+            SetupAction::InstallKiroCli => system::open_path(Path::new(KIRO_CLI_DOCS)),
+            SetupAction::SignInKiro => {
+                let cli_path = self.settings.kiro.cli_path.as_deref();
+                match crate::providers::cli::locate("kiro-cli", cli_path) {
+                    Some(cli) => {
+                        if let Err(e) = system::run_in_terminal(&cli, &["login"], &self.data_dir) {
+                            system::alert("Kiro sign-in", &format!("Could not start `kiro-cli login`: {e}"));
+                        }
+                    }
+                    None => system::open_path(Path::new(KIRO_CLI_DOCS)),
+                }
+            }
+        }
+    }
+
+    fn toggle_claude_connection(&mut self) {
+        use crate::providers::claude::connect;
+        let Some(file) = connect::settings_path() else { return };
+        if !connect::is_connected(&file) {
+            self.connect_claude();
+            return;
+        }
+        let question = format!(
+            "Remove AI Monitor from Claude Code's status line?\n\n{}\n\nYour previous status line, if you had one, is restored.",
+            file.display()
+        );
+        if system::confirm("Disconnect Claude usage", &question, "Disconnect") {
+            if let Err(e) = connect::disconnect(&file, &self.data_dir) {
+                system::alert("Disconnect Claude usage", &e);
+            }
+            self.refresh_usage();
+        }
+        self.sync_menu();
+    }
+
+    /// Adds the status line bridge to Claude Code's settings, after the user confirms.
+    fn connect_claude(&mut self) {
+        use crate::providers::claude::connect;
+        let Some(file) = connect::settings_path() else { return };
+        let question = format!(
+            "Claude Code shares your 5-hour and weekly limits only with its status line command.\n\n\
+             AI Monitor will set that command in:\n{}\n\n\
+             • A backup of the file is saved first.\n\
+             • Nothing else in the file changes.\n\
+             • A status line you already use keeps working.\n\n\
+             Connect now?",
+            file.display()
+        );
+        if !system::confirm("Connect Claude usage", &question, "Connect") {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ai-monitor"));
+        match connect::connect(&file, &exe, &self.data_dir) {
+            Ok(()) => system::alert(
+                "Claude usage connected",
+                "Your limits appear after your next reply in Claude Code.\n\n\
+                 If you move AI Monitor to another folder, click Connect again.",
+            ),
+            Err(e) => {
+                system::alert(
+                    "Connect Claude usage",
+                    &format!("{e}\n\nAI Monitor will open the manual steps instead."),
+                );
+                self.open_claude_setup();
+            }
+        }
+        self.refresh_usage();
+        self.sync_menu();
     }
 
     fn open_claude_setup(&self) {
@@ -364,8 +452,8 @@ impl Shell {
              {snippet}\n\n\
              Already using a status line? Keep it by chaining it:\n\
              \"command\": \"<the command above> --chain <your previous command>\"\n\n\
-             AI Monitor never edits your Claude settings and never reads credentials.\n\
-             It stores only the rate-limit percentages and reset times, in:\n\
+             AI Monitor never reads credentials. It stores only the rate-limit\n\
+             percentages and reset times, in:\n\
              {}\n",
             crate::providers::claude_usage_file(&self.data_dir).display()
         );

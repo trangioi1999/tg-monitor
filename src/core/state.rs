@@ -126,12 +126,38 @@ impl UsageState {
     }
 }
 
+/// Something the user can do to make a provider's usage available, offered as a
+/// button on its row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupAction {
+    /// Add AI Monitor's status line bridge to Claude Code's settings.
+    ConnectClaude,
+    /// Kiro is on this machine, but its CLI (the usage source) is not.
+    InstallKiroCli,
+    /// Kiro CLI is installed but not signed in.
+    SignInKiro,
+}
+
+impl SetupAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            SetupAction::ConnectClaude => "Connect",
+            SetupAction::InstallKiroCli => "Get CLI",
+            SetupAction::SignInKiro => "Sign in",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderStatus {
     pub id: ProviderId,
     pub display_name: &'static str,
     pub activity: Activity,
     pub usage: UsageState,
+    /// The tool is installed or has been used on this machine.
+    pub installed: bool,
+    /// Action that would make usage available, when there is one.
+    pub setup: Option<SetupAction>,
     /// Last time the usage source was checked successfully or not.
     pub last_updated: Option<SystemTime>,
 }
@@ -227,6 +253,8 @@ mod tests {
             display_name: "x",
             activity: Activity { active_sessions: n },
             usage: UsageState::NotChecked,
+            installed: true,
+            setup: None,
             last_updated: None,
         };
         let s = Snapshot::empty(vec![

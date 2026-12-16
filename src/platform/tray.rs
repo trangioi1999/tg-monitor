@@ -62,7 +62,7 @@ impl AppMenu {
                 .map(|(name, s)| (CheckMenuItem::new(*name, true, false, None), *s))
                 .collect(),
             refresh: MenuItem::new("Refresh now", true, None),
-            claude_setup: MenuItem::new("Set up Claude usage…", true, None),
+            claude_setup: MenuItem::new("Connect Claude usage…", true, None),
             open_data: MenuItem::new("Open data folder", true, None),
             quit: MenuItem::new("Quit AI Monitor", true, None),
         };
@@ -86,13 +86,18 @@ impl AppMenu {
             &sep(),
             &m.quit,
         ]);
-        m.sync(settings, true);
+        m.sync(settings, true, false);
         m
     }
 
     /// Updates check marks and labels from the current state.
-    pub fn sync(&self, settings: &Settings, visible: bool) {
+    pub fn sync(&self, settings: &Settings, visible: bool, claude_connected: bool) {
         self.show.set_text(if visible { "Hide widget" } else { "Show widget" });
+        self.claude_setup.set_text(if claude_connected {
+            "Disconnect Claude usage…"
+        } else {
+            "Connect Claude usage…"
+        });
         self.compact.set_checked(settings.mode == WindowMode::Compact);
         self.topmost.set_checked(settings.always_on_top);
         self.click_through.set_checked(settings.click_through);

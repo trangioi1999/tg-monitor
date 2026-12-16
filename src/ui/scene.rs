@@ -2,7 +2,7 @@
 //! It is pure and deterministic, so layout and hit-testing are unit-tested without a window.
 
 use super::theme::{self, Rgba};
-use super::view::{RowStatus, ViewModel};
+use super::view::{RowStatus, RowView, ViewModel};
 use crate::core::config::WindowMode;
 use crate::core::state::ProviderId;
 
@@ -45,12 +45,8 @@ pub enum IconKind {
     Provider(ProviderId),
     Gear,
     Minus,
-    Close,
     ChevronDown,
-    ChevronRight,
     Chip,
-    Pulse,
-    Clock,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,8 +98,9 @@ pub enum Item {
 pub enum Hit {
     Settings,
     Minimize,
-    Close,
     Expand,
+    /// The setup button on a provider's row (Connect, Sign in, …).
+    Setup(ProviderId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -208,24 +205,235 @@ pub fn build(mode: WindowMode, vm: &ViewModel, hover: Option<Hit>, m: &dyn Measu
     }
 }
 
-const PAD: f32 = 20.0;
-const TEXT_X: f32 = 76.0;
+const PAD: f32 = 12.0;
+/// Left edge of row text, right of the provider logo.
+const TEXT_X: f32 = 44.0;
+
+fn divider(items: &mut Vec<Item>, w: f32, y: f32) {
+    items.push(Item::Line {
+        x0: PAD,
+        y0: y,
+        x1: w - PAD,
+        y1: y,
+        width: 1.0,
+        color: theme::DIVIDER,
+    });
+}
+
+/// A pill-shaped text button (a row's setup action). Returns its rectangle.
+#[allow(clippy::too_many_arguments)]
+fn chip_button(
+    items: &mut Vec<Item>,
+    hits: &mut Vec<(Rect, Hit)>,
+    right: f32,
+    y: f32,
+    label: &str,
+    accent: Rgba,
+    hit: Hit,
+    hover: Option<Hit>,
+    m: &dyn Measure,
+) {
+    let size = 10.5;
+    let w = m.width(label, size, Weight::Semibold) + 20.0;
+    let rect = Rect::new(right - w, y, w, 20.0);
+    let alpha = if hover == Some(hit) { 120 } else { 70 };
+    items.push(Item::Fill {
+        rect,
+        radius: 10.0,
+        color: accent.with_alpha(alpha),
+    });
+    items.push(text(
+        rect.x + w / 2.0,
+        y + 14.0,
+        size,
+        Weight::Semibold,
+        theme::TEXT,
+        label,
+        Align::Center,
+    ));
+    hits.push((rect, hit));
+}
+
+fn row_items(
+    items: &mut Vec<Item>,
+    hits: &mut Vec<(Rect, Hit)>,
+    row: &RowView,
+    w: f32,
+    mut y: f32,
+    hover: Option<Hit>,
+    m: &dyn Measure,
+) -> f32 {
+    let accent = accent_of(row.id);
+    items.push(Item::Icon {
+        kind: IconKind::Provider(row.id),
+        rect: Rect::new(PAD, y + 9.0, 22.0, 22.0),
+        color: accent,
+    });
+    let right_w = match row.setup {
+        Some(_) => 80.0,
+        None => {
+            m.width(&row.headline, 14.0, Weight::Semibold)
+                .max(m.width(&row.caption, 9.5, Weight::Regular))
+                + 8.0
+        }
+    };
+    items.push(Item::Text {
+        x: TEXT_X,
+        baseline: y + 19.0,
+        size: 12.5,
+        weight: Weight::Semibold,
+        color: theme::TEXT,
+        text: row.name.clone(),
+        align: Align::Left,
+        max_width: Some(w - TEXT_X - PAD - right_w),
+    });
+    let (dot, status) = match row.status {
+        RowStatus::Running(1) => (theme::ACTIVE, "Running · 1 session".to_string()),
+        RowStatus::Running(n) => (theme::ACTIVE, format!("Running · {n} sessions")),
+        RowStatus::Idle => (theme::IDLE, "Idle".to_string()),
+    };
+    items.push(Item::Dot {
+        cx: TEXT_X + 2.5,
+        cy: y + 29.5,
+        r: 2.5,
+        color: dot,
+    });
+    items.push(text(
+        TEXT_X + 9.0,
+        y + 33.0,
+        10.5,
+        Weight::Regular,
+        if dot == theme::ACTIVE {
+            theme::ACTIVE
+        } else {
+            theme::TEXT_DIM
+        },
+        status,
+        Align::Left,
+    ));
+    match row.setup {
+        Some(action) => chip_button(
+            items,
+            hits,
+            w - PAD,
+            y + 11.0,
+            action.label(),
+            accent,
+            Hit::Setup(row.id),
+            hover,
+            m,
+        ),
+        None => {
+            let headline_color = if row.headline == "—" {
+                theme::TEXT_DIM
+            } else {
+                theme::TEXT
+            };
+            items.push(text(
+                w - PAD,
+                y + 20.0,
+                14.0,
+                Weight::Semibold,
+                headline_color,
+                row.headline.clone(),
+                Align::Right,
+            ));
+            items.push(text(
+                w - PAD,
+                y + 33.0,
+                9.5,
+                Weight::Regular,
+                theme::TEXT_DIM,
+                row.caption.clone(),
+                Align::Right,
+            ));
+        }
+    }
+    y += 40.0;
+
+    let single = row.bars.len() == 1;
+    let label_w = row
+        .bars
+        .iter()
+        .map(|b| m.width(&b.label, 10.0, Weight::Regular))
+        .fold(0.0, f32::max)
+        + 8.0;
+    let value_w = row
+        .bars
+        .iter()
+        .map(|b| m.width(&b.value, 10.0, Weight::Regular))
+        .fold(0.0, f32::max)
+        + 8.0;
+    for b in &row.bars {
+        let color = theme::bar_color(accent, b.percentage);
+        if single {
+            bar(
+                items,
+                Rect::new(TEXT_X, y + 2.0, w - TEXT_X - PAD, 4.0),
+                b.fraction,
+                color,
+            );
+            y += 10.0;
+        } else {
+            items.push(text(
+                TEXT_X,
+                y + 9.0,
+                10.0,
+                Weight::Regular,
+                theme::TEXT_DIM,
+                b.label.clone(),
+                Align::Left,
+            ));
+            let bx = TEXT_X + label_w;
+            bar(
+                items,
+                Rect::new(bx, y + 4.5, (w - PAD - value_w - bx).max(20.0), 4.0),
+                b.fraction,
+                color,
+            );
+            items.push(text(
+                w - PAD,
+                y + 9.0,
+                10.0,
+                Weight::Regular,
+                theme::TEXT,
+                b.value.clone(),
+                Align::Right,
+            ));
+            y += 14.0;
+        }
+    }
+    if let Some(note) = &row.note {
+        items.push(Item::Text {
+            x: TEXT_X,
+            baseline: y + 9.0,
+            size: 9.5,
+            weight: Weight::Regular,
+            color: theme::TEXT_FAINT,
+            text: note.clone(),
+            align: Align::Left,
+            max_width: Some(w - TEXT_X - PAD),
+        });
+        y += 13.0;
+    }
+    y + 6.0
+}
 
 fn build_expanded(vm: &ViewModel, hover: Option<Hit>, m: &dyn Measure) -> Scene {
     let w = theme::EXPANDED_WIDTH;
     let mut items = Vec::with_capacity(64);
-    let mut hits = Vec::with_capacity(4);
+    let mut hits = Vec::with_capacity(6);
 
     // Header
     items.push(Item::Icon {
         kind: IconKind::AppLogo,
-        rect: Rect::new(PAD, 17.0, 22.0, 22.0),
+        rect: Rect::new(PAD, 11.0, 14.0, 14.0),
         color: theme::LOGO,
     });
     items.push(text(
-        52.0,
-        34.0,
-        17.0,
+        32.0,
+        23.0,
+        12.5,
         Weight::Semibold,
         theme::TEXT,
         "AI Monitor",
@@ -236,27 +444,27 @@ fn build_expanded(vm: &ViewModel, hover: Option<Hit>, m: &dyn Measure) -> Scene 
     } else {
         theme::IDLE
     };
-    let ax = 52.0 + m.width("AI Monitor", 17.0, Weight::Semibold) + 16.0;
+    let ax = 32.0 + m.width("AI Monitor", 12.5, Weight::Semibold) + 10.0;
     items.push(Item::Dot {
-        cx: ax + 4.0,
-        cy: 28.5,
-        r: 4.0,
+        cx: ax + 3.0,
+        cy: 19.0,
+        r: 3.0,
         color: active_color,
     });
     items.push(Item::Text {
-        x: ax + 13.0,
-        baseline: 33.0,
-        size: 13.0,
+        x: ax + 10.0,
+        baseline: 22.5,
+        size: 10.5,
         weight: Weight::Semibold,
         color: active_color,
-        text: format!("{} Active", vm.active_total),
+        text: format!("{} active", vm.active_total),
         align: Align::Left,
-        max_width: Some((w - 120.0 - ax - 13.0).max(0.0)),
+        max_width: Some((w - 64.0 - ax - 10.0).max(0.0)),
     });
     button(
         &mut items,
         &mut hits,
-        Rect::new(w - 112.0, 14.0, 28.0, 28.0),
+        Rect::new(w - 58.0, 7.0, 22.0, 22.0),
         IconKind::Gear,
         Hit::Settings,
         hover,
@@ -264,308 +472,113 @@ fn build_expanded(vm: &ViewModel, hover: Option<Hit>, m: &dyn Measure) -> Scene 
     button(
         &mut items,
         &mut hits,
-        Rect::new(w - 78.0, 14.0, 28.0, 28.0),
+        Rect::new(w - 32.0, 7.0, 22.0, 22.0),
         IconKind::Minus,
         Hit::Minimize,
         hover,
     );
-    button(
-        &mut items,
-        &mut hits,
-        Rect::new(w - 44.0, 14.0, 28.0, 28.0),
-        IconKind::Close,
-        Hit::Close,
-        hover,
-    );
-    let mut y = 56.0;
-    items.push(Item::Line {
-        x0: 16.0,
-        y0: y,
-        x1: w - 16.0,
-        y1: y,
-        width: 1.0,
-        color: theme::DIVIDER,
-    });
+    let mut y = 36.0;
+    divider(&mut items, w, y);
 
-    // Provider rows
+    // Provider rows: only tools found on this machine.
     for (i, row) in vm.rows.iter().enumerate() {
         if i > 0 {
-            items.push(Item::Line {
-                x0: 16.0,
-                y0: y,
-                x1: w - 16.0,
-                y1: y,
-                width: 1.0,
-                color: theme::DIVIDER,
-            });
+            divider(&mut items, w, y);
         }
-        let accent = accent_of(row.id);
-        items.push(Item::Icon {
-            kind: IconKind::Provider(row.id),
-            rect: Rect::new(PAD + 2.0, y + 16.0, 38.0, 38.0),
-            color: accent,
-        });
-        items.push(text(
-            TEXT_X,
-            y + 33.0,
-            17.0,
-            Weight::Semibold,
-            theme::TEXT,
-            row.name.clone(),
-            Align::Left,
-        ));
-        let (dot, status) = match row.status {
-            RowStatus::Running(1) => (theme::ACTIVE, "Running (1 session)".to_string()),
-            RowStatus::Running(n) => (theme::ACTIVE, format!("Running ({n} sessions)")),
-            RowStatus::Idle => (theme::IDLE, "Idle".to_string()),
-        };
-        items.push(Item::Dot {
-            cx: TEXT_X + 4.0,
-            cy: y + 49.5,
-            r: 4.0,
-            color: dot,
-        });
-        let status_color = if dot == theme::ACTIVE {
-            theme::ACTIVE
-        } else {
-            theme::TEXT_DIM
-        };
-        items.push(text(
-            TEXT_X + 14.0,
-            y + 54.0,
-            13.0,
-            Weight::Regular,
-            status_color,
-            status,
-            Align::Left,
-        ));
-        let headline_color = if row.headline == "—" {
-            theme::TEXT_DIM
-        } else {
-            theme::TEXT
-        };
-        items.push(text(
-            w - PAD,
-            y + 35.0,
-            22.0,
-            Weight::Semibold,
-            headline_color,
-            row.headline.clone(),
-            Align::Right,
-        ));
-        items.push(text(
-            w - PAD,
-            y + 54.0,
-            12.0,
-            Weight::Regular,
-            theme::TEXT_DIM,
-            row.caption.clone(),
-            Align::Right,
-        ));
-        y += 66.0;
-
-        let single = row.bars.len() == 1;
-        let label_w = row
-            .bars
-            .iter()
-            .map(|b| m.width(&b.label, 12.0, Weight::Regular))
-            .fold(0.0, f32::max)
-            + 12.0;
-        let value_w = row
-            .bars
-            .iter()
-            .map(|b| m.width(&b.value, 12.0, Weight::Regular))
-            .fold(0.0, f32::max)
-            + 12.0;
-        for b in &row.bars {
-            let color = theme::bar_color(accent, b.percentage);
-            if single {
-                bar(
-                    &mut items,
-                    Rect::new(TEXT_X, y + 4.0, w - TEXT_X - PAD, 7.0),
-                    b.fraction,
-                    color,
-                );
-                y += 18.0;
-            } else {
-                items.push(text(
-                    TEXT_X,
-                    y + 13.0,
-                    12.0,
-                    Weight::Regular,
-                    theme::TEXT_DIM,
-                    b.label.clone(),
-                    Align::Left,
-                ));
-                let bx = TEXT_X + label_w;
-                bar(
-                    &mut items,
-                    Rect::new(bx, y + 5.0, (w - PAD - value_w - bx).max(20.0), 6.0),
-                    b.fraction,
-                    color,
-                );
-                items.push(text(
-                    w - PAD,
-                    y + 13.0,
-                    12.0,
-                    Weight::Regular,
-                    theme::TEXT,
-                    b.value.clone(),
-                    Align::Right,
-                ));
-                y += 22.0;
-            }
-        }
-        if let Some(note) = &row.note {
-            items.push(Item::Text {
-                x: TEXT_X,
-                baseline: y + 12.0,
-                size: 11.5,
-                weight: Weight::Regular,
-                color: theme::TEXT_FAINT,
-                text: note.clone(),
-                align: Align::Left,
-                max_width: Some(w - TEXT_X - PAD),
-            });
-            y += 18.0;
-        }
-        y += 12.0;
+        y = row_items(&mut items, &mut hits, row, w, y, hover, m);
     }
 
-    // Idle group
+    // Installed tools that are idle and have no usage source.
     if let Some(group) = &vm.idle_group {
-        items.push(Item::Line {
-            x0: 16.0,
-            y0: y,
-            x1: w - 16.0,
-            y1: y,
-            width: 1.0,
-            color: theme::DIVIDER,
-        });
-        let n = group.ids.len().min(2);
+        if !vm.rows.is_empty() {
+            divider(&mut items, w, y);
+        }
         for (k, id) in group.ids.iter().take(2).enumerate() {
-            let size = if n == 1 { 34.0 } else { 26.0 };
-            let off = k as f32 * 14.0;
+            let off = k as f32 * 8.0;
             items.push(Item::Icon {
                 kind: IconKind::Provider(*id),
-                rect: Rect::new(PAD + 4.0 + off, y + 12.0 + off * 0.6, size, size),
+                rect: Rect::new(PAD + off, y + 9.0 + off * 0.5, 16.0, 16.0),
                 color: accent_of(*id),
             });
         }
         items.push(Item::Text {
             x: TEXT_X,
-            baseline: y + 27.0,
-            size: 15.0,
+            baseline: y + 17.0,
+            size: 11.5,
             weight: Weight::Regular,
             color: theme::TEXT,
             text: group.names.clone(),
             align: Align::Left,
-            max_width: Some(w - TEXT_X - PAD - 64.0),
+            max_width: Some(w - TEXT_X - PAD),
         });
         items.push(Item::Dot {
-            cx: TEXT_X + 4.0,
-            cy: y + 42.5,
-            r: 4.0,
+            cx: TEXT_X + 2.5,
+            cy: y + 26.5,
+            r: 2.5,
             color: theme::IDLE,
         });
         items.push(text(
-            TEXT_X + 14.0,
-            y + 47.0,
-            13.0,
+            TEXT_X + 9.0,
+            y + 30.0,
+            10.5,
             Weight::Regular,
             theme::TEXT_DIM,
             "Idle",
             Align::Left,
         ));
-        let chip = Rect::new(w - PAD - 52.0, y + 17.0, 52.0, 26.0);
-        items.push(Item::Fill {
-            rect: chip,
-            radius: 13.0,
-            color: theme::CHIP,
-        });
-        items.push(text(
-            chip.x + chip.w / 2.0,
-            chip.y + 17.5,
-            13.0,
-            Weight::Regular,
-            theme::TEXT,
-            "Idle",
-            Align::Center,
-        ));
-        y += 60.0;
+        y += 38.0;
     }
 
-    // Footer
-    items.push(Item::Line {
-        x0: 16.0,
-        y0: y,
-        x1: w - 16.0,
-        y1: y,
-        width: 1.0,
-        color: theme::DIVIDER,
-    });
-    let fy = y + 28.0;
+    if vm.rows.is_empty() && vm.idle_group.is_none() {
+        items.push(text(
+            w / 2.0,
+            y + 21.0,
+            11.0,
+            Weight::Regular,
+            theme::TEXT_DIM,
+            "No AI coding agents found on this machine",
+            Align::Center,
+        ));
+        y += 34.0;
+    }
+
+    // Footer: this app's own resource use, and the last usage sync.
+    divider(&mut items, w, y);
+    let fy = y + 17.0;
     let mut x = PAD;
     items.push(Item::Icon {
         kind: IconKind::Chip,
-        rect: Rect::new(x, y + 13.0, 18.0, 18.0),
+        rect: Rect::new(x, y + 7.5, 11.0, 11.0),
         color: theme::TEXT_DIM,
     });
-    x += 25.0;
-    items.push(text(x, fy, 13.0, Weight::Regular, theme::TEXT_DIM, "RAM", Align::Left));
-    x += m.width("RAM", 13.0, Weight::Regular) + 6.0;
-    items.push(text(
-        x,
-        fy,
-        13.0,
-        Weight::Semibold,
-        theme::TEXT,
-        vm.memory.clone(),
-        Align::Left,
-    ));
-    x += m.width(&vm.memory, 13.0, Weight::Semibold) + 14.0;
-    items.push(Item::Line {
-        x0: x,
-        y0: y + 14.0,
-        x1: x,
-        y1: y + 30.0,
-        width: 1.0,
-        color: theme::DIVIDER,
-    });
-    x += 14.0;
-    items.push(Item::Icon {
-        kind: IconKind::Pulse,
-        rect: Rect::new(x, y + 13.0, 18.0, 18.0),
-        color: theme::TEXT_DIM,
-    });
-    x += 25.0;
-    items.push(text(x, fy, 13.0, Weight::Regular, theme::TEXT_DIM, "CPU", Align::Left));
-    x += m.width("CPU", 13.0, Weight::Regular) + 6.0;
-    items.push(text(
-        x,
-        fy,
-        13.0,
-        Weight::Semibold,
-        theme::TEXT,
-        vm.cpu.clone(),
-        Align::Left,
-    ));
-    let updated_w = m.width(&vm.updated, 12.0, Weight::Regular);
-    items.push(text(
-        w - PAD,
-        fy,
-        12.0,
-        Weight::Regular,
-        theme::TEXT_FAINT,
-        vm.updated.clone(),
-        Align::Right,
-    ));
-    items.push(Item::Icon {
-        kind: IconKind::Clock,
-        rect: Rect::new(w - PAD - updated_w - 21.0, y + 14.5, 15.0, 15.0),
-        color: theme::TEXT_FAINT,
-    });
-    y += 44.0;
+    x += 15.0;
+    // Labelled as the app's own figures, so they are not read as whole-machine numbers.
+    items.push(text(x, fy, 10.0, Weight::Semibold, theme::TEXT_DIM, "App", Align::Left));
+    x += m.width("App", 10.0, Weight::Semibold) + 8.0;
+    for (label, value) in [("RAM", &vm.memory), ("CPU", &vm.cpu)] {
+        items.push(text(
+            x,
+            fy,
+            10.0,
+            Weight::Regular,
+            theme::TEXT_FAINT,
+            label,
+            Align::Left,
+        ));
+        x += m.width(label, 10.0, Weight::Regular) + 4.0;
+        items.push(text(
+            x,
+            fy,
+            10.0,
+            Weight::Semibold,
+            theme::TEXT,
+            value.clone(),
+            Align::Left,
+        ));
+        x += m.width(value, 10.0, Weight::Semibold) + 10.0;
+    }
+    // The last usage sync time is in the tooltip; the footer stays uncluttered.
+    y += 26.0;
 
     let mut all = Vec::with_capacity(items.len() + 2);
     let frame = Rect::new(0.0, 0.0, w, y);
@@ -592,97 +605,64 @@ fn build_expanded(vm: &ViewModel, hover: Option<Hit>, m: &dyn Measure) -> Scene 
 fn build_compact(vm: &ViewModel, hover: Option<Hit>, m: &dyn Measure) -> Scene {
     let h = theme::COMPACT_HEIGHT;
     let c = &vm.compact;
-    let mut items = Vec::with_capacity(16);
+    let mut items = Vec::with_capacity(12);
     items.push(Item::Icon {
         kind: IconKind::Provider(c.provider),
-        rect: Rect::new(15.0, 11.0, 24.0, 24.0),
+        rect: Rect::new(8.0, 7.0, 18.0, 18.0),
         color: accent_of(c.provider),
     });
-    let mut x = 50.0;
+    let mut x = 33.0;
     let active_color = if c.active > 0 { theme::ACTIVE } else { theme::IDLE };
     items.push(Item::Dot {
-        cx: x + 4.0,
-        cy: 23.0,
-        r: 4.0,
+        cx: x + 3.0,
+        cy: 16.0,
+        r: 3.0,
         color: active_color,
     });
-    x += 12.0;
+    x += 9.0;
     let count = c.active.to_string();
     items.push(text(
         x,
-        28.5,
-        15.0,
+        20.5,
+        12.0,
         Weight::Semibold,
         active_color,
         count.clone(),
         Align::Left,
     ));
-    x += m.width(&count, 15.0, Weight::Semibold) + 12.0;
+    x += m.width(&count, 12.0, Weight::Semibold) + 8.0;
     items.push(Item::Line {
         x0: x,
-        y0: 13.0,
+        y0: 9.0,
         x1: x,
-        y1: 33.0,
+        y1: 23.0,
         width: 1.0,
         color: theme::DIVIDER,
     });
-    x += 12.0;
+    x += 8.0;
     let pct = c.percentage.clone().unwrap_or_else(|| "—".into());
-    let pw = m.width(&pct, 15.0, Weight::Semibold).max(30.0);
-    let pct_baseline = if c.fraction.is_some() { 26.0 } else { 28.5 };
-    items.push(text(
-        x,
-        pct_baseline,
-        15.0,
-        Weight::Semibold,
-        theme::TEXT,
-        pct,
-        Align::Left,
-    ));
+    let pw = m.width(&pct, 12.0, Weight::Semibold).max(22.0);
+    let baseline = if c.fraction.is_some() { 18.5 } else { 20.5 };
+    items.push(text(x, baseline, 12.0, Weight::Semibold, theme::TEXT, pct, Align::Left));
     if let Some(f) = c.fraction {
         bar(
             &mut items,
-            Rect::new(x, 31.5, pw, 3.5),
+            Rect::new(x, 22.0, pw, 2.5),
             f,
             theme::bar_color(accent_of(c.provider), c.bar_percentage),
         );
     }
-    x += pw + 12.0;
-    items.push(Item::Line {
-        x0: x,
-        y0: 13.0,
-        x1: x,
-        y1: 33.0,
-        width: 1.0,
-        color: theme::DIVIDER,
-    });
-    x += 11.0;
-    items.push(Item::Icon {
-        kind: IconKind::Chip,
-        rect: Rect::new(x, 14.0, 18.0, 18.0),
-        color: theme::TEXT_DIM,
-    });
-    x += 24.0;
-    items.push(text(
-        x,
-        28.5,
-        14.0,
-        Weight::Semibold,
-        theme::TEXT,
-        c.memory.clone(),
-        Align::Left,
-    ));
-    x += m.width(&c.memory, 14.0, Weight::Semibold) + 6.0;
+    x += pw + 2.0;
     let mut hits = Vec::new();
     button(
         &mut items,
         &mut hits,
-        Rect::new(x, 9.0, 28.0, 28.0),
+        Rect::new(x, 6.0, 20.0, 20.0),
         IconKind::ChevronDown,
         Hit::Expand,
         hover,
     );
-    let w = (x + 28.0 + 12.0).max(theme::COMPACT_MIN_WIDTH);
+    let w = (x + 20.0 + 6.0).max(theme::COMPACT_MIN_WIDTH);
     let frame = Rect::new(0.0, 0.0, w, h);
     let mut all = Vec::with_capacity(items.len() + 2);
     all.push(Item::Fill {
@@ -717,6 +697,8 @@ mod tests {
             display_name: name,
             activity: Activity { active_sessions: n },
             usage: UsageState::Unavailable("n/a".into()),
+            installed: true,
+            setup: None,
             last_updated: None,
         };
         let snap = Snapshot::empty(vec![
@@ -732,11 +714,11 @@ mod tests {
     fn expanded_hit_regions() {
         let s = build(WindowMode::Expanded, &vm(), None, &ApproxMeasure);
         assert_eq!(s.width, theme::EXPANDED_WIDTH);
-        assert!(s.height > 200.0 && s.height < 500.0, "height {}", s.height);
-        assert_eq!(s.hit_test(s.width - 30.0, 28.0), Some(Hit::Close));
-        assert_eq!(s.hit_test(s.width - 64.0, 28.0), Some(Hit::Minimize));
-        assert_eq!(s.hit_test(s.width - 98.0, 28.0), Some(Hit::Settings));
-        assert_eq!(s.hit_test(100.0, 28.0), None, "title area drags");
+        assert!(s.height > 120.0 && s.height < 320.0, "height {}", s.height);
+        assert_eq!(s.hit_test(s.width - 21.0, 18.0), Some(Hit::Minimize));
+        assert_eq!(s.hit_test(s.width - 47.0, 18.0), Some(Hit::Settings));
+        assert_eq!(s.hit_test(s.width - 6.0, 18.0), None, "no close button");
+        assert_eq!(s.hit_test(100.0, 18.0), None, "title area drags");
         assert_eq!(s.hit_test(200.0, s.height - 10.0), None);
     }
 
@@ -744,21 +726,47 @@ mod tests {
     fn compact_hit_regions() {
         let s = build(WindowMode::Compact, &vm(), None, &ApproxMeasure);
         assert!(
-            s.width >= theme::COMPACT_MIN_WIDTH && s.width < 320.0,
+            s.width >= theme::COMPACT_MIN_WIDTH && s.width < 200.0,
             "width {}",
             s.width
         );
         assert_eq!(s.height, theme::COMPACT_HEIGHT);
-        assert_eq!(s.hit_test(s.width - 28.0, 23.0), Some(Hit::Expand));
-        assert_eq!(s.hit_test(30.0, 23.0), None);
+        assert_eq!(s.hit_test(s.width - 16.0, 16.0), Some(Hit::Expand));
+        assert_eq!(s.hit_test(20.0, 16.0), None);
     }
 
     #[test]
     fn hover_adds_highlight_only() {
         let a = build(WindowMode::Expanded, &vm(), None, &ApproxMeasure);
-        let b = build(WindowMode::Expanded, &vm(), Some(Hit::Close), &ApproxMeasure);
+        let b = build(WindowMode::Expanded, &vm(), Some(Hit::Minimize), &ApproxMeasure);
         assert_eq!(b.items.len(), a.items.len() + 1);
         assert_eq!(a.hits, b.hits);
+    }
+
+    #[test]
+    fn setup_button_is_clickable() {
+        let mut v = vm();
+        v.rows[0].setup = Some(crate::core::state::SetupAction::ConnectClaude);
+        let s = build(WindowMode::Expanded, &v, None, &ApproxMeasure);
+        let (rect, _) = s
+            .hits
+            .iter()
+            .find(|(_, h)| *h == Hit::Setup(ProviderId::Claude))
+            .expect("setup button");
+        let (cx, cy) = rect.center();
+        assert_eq!(s.hit_test(cx, cy), Some(Hit::Setup(ProviderId::Claude)));
+    }
+
+    #[test]
+    fn empty_state_when_nothing_is_installed() {
+        let snap = Snapshot::empty(vec![]);
+        let v = ViewModel::build(&snap, &Settings::default(), std::time::SystemTime::now(), 0);
+        let s = build(WindowMode::Expanded, &v, None, &ApproxMeasure);
+        assert!(
+            s.items
+                .iter()
+                .any(|i| matches!(i, Item::Text { text, .. } if text.contains("No AI coding agents")))
+        );
     }
 
     #[test]

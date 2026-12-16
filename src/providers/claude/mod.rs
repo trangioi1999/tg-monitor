@@ -1,12 +1,13 @@
 //! Claude Code provider: CLI session detection plus account usage from the statusLine bridge.
 
+pub mod connect;
 pub mod statusline;
 pub mod usage;
 
 use std::time::SystemTime;
 
-use super::{Descriptor, Provider, UsageContext};
-use crate::core::state::{ProviderId, UsageState};
+use super::{Descriptor, InstallHints, Provider, UsageContext};
+use crate::core::state::{ProviderId, SetupAction, UsageState};
 use crate::monitor::process::MatchRules;
 
 pub static DESCRIPTOR: Descriptor = Descriptor {
@@ -22,6 +23,12 @@ pub static DESCRIPTOR: Descriptor = Descriptor {
         // The Claude desktop app shares the name `Claude`/`claude.exe` and is not a CLI session.
         exclude_exe_contains: &["claude.app/contents/macos/claude", "/anthropicclaude/"],
     },
+    install: InstallHints {
+        commands: &["claude"],
+        apps: &[],
+        // Claude Code writes ~/.claude.json on first run.
+        home_markers: &[".claude.json"],
+    },
 };
 
 pub struct ClaudeProvider {
@@ -31,6 +38,11 @@ pub struct ClaudeProvider {
     force: bool,
     /// Expiry of the soonest usage window, so the state is recomputed when it passes.
     next_expiry: Option<SystemTime>,
+    /// Claude Code's settings file, its modification time when last read, and whether
+    /// its status line runs the bridge.
+    settings_file: Option<std::path::PathBuf>,
+    settings_mtime: Option<SystemTime>,
+    connected: bool,
 }
 
 impl ClaudeProvider {
@@ -40,6 +52,9 @@ impl ClaudeProvider {
             last: None,
             force: true,
             next_expiry: None,
+            settings_file: connect::settings_path(),
+            settings_mtime: None,
+            connected: false,
         }
     }
 }
@@ -59,13 +74,25 @@ impl Provider for ClaudeProvider {
     fn poll_usage(&mut self, ctx: &UsageContext<'_>) -> Option<UsageState> {
         let path = super::claude_usage_file(ctx.data_dir);
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let settings_mtime = self
+            .settings_file
+            .as_ref()
+            .and_then(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok());
+        let settings_changed = settings_mtime != self.settings_mtime;
         let expired = self.next_expiry.is_some_and(|t| t <= ctx.now);
-        if !self.force && !expired && mtime == self.seen_mtime && self.last.is_some() {
+        if !self.force && !expired && !settings_changed && mtime == self.seen_mtime && self.last.is_some() {
             return None;
+        }
+        if settings_changed || self.force {
+            self.settings_mtime = settings_mtime;
+            self.connected = self.settings_file.as_deref().is_some_and(connect::is_connected);
         }
         self.force = false;
         self.seen_mtime = mtime;
-        let state = usage::read(&path, ctx.now);
+        let mut state = usage::read(&path, ctx.now);
+        if self.connected && state == UsageState::Unavailable(usage::NOT_CONNECTED.into()) {
+            state = UsageState::Unavailable(usage::WAITING.into());
+        }
         self.next_expiry = state.windows().iter().filter_map(|w| w.resets_at).min();
         if self.last.as_ref() == Some(&state) {
             return None;
@@ -76,6 +103,11 @@ impl Provider for ClaudeProvider {
 
     fn request_refresh(&mut self) {
         self.force = true;
+    }
+
+    fn setup(&self) -> Option<SetupAction> {
+        let has_data = matches!(self.last, Some(UsageState::Available { .. }));
+        (!self.connected && !has_data && self.settings_file.is_some()).then_some(SetupAction::ConnectClaude)
     }
 }
 
@@ -89,6 +121,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ai-monitor-claude-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut p = ClaudeProvider::new();
+        p.settings_file = Some(dir.join("settings.json"));
         let ctx = UsageContext {
             now: SystemTime::now(),
             data_dir: &dir,

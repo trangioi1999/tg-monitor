@@ -1,6 +1,6 @@
 //! Codex CLI provider: session detection only. No official usage source is known yet.
 
-use super::{Descriptor, Provider, UsageContext};
+use super::{Descriptor, InstallHints, Provider, UsageContext};
 use crate::core::state::{ProviderId, UsageState};
 use crate::monitor::process::MatchRules;
 
@@ -13,6 +13,11 @@ pub static DESCRIPTOR: Descriptor = Descriptor {
         exe_contains: &["/@openai/codex/"],
         script_contains: &["@openai/codex"],
         exclude_exe_contains: &["codex.app/"],
+    },
+    install: InstallHints {
+        commands: &["codex"],
+        apps: &[],
+        home_markers: &[".codex"],
     },
 };
 

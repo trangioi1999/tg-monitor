@@ -165,10 +165,12 @@ pub fn parse(text: &str) -> Result<KiroUsage, String> {
 }
 
 /// Turns a failed run into a short, user-facing reason.
+pub const NOT_SIGNED_IN: &str = "Not signed in to Kiro CLI.";
+
 pub fn failure_reason(stdout: &str, stderr: &str) -> String {
     let all = format!("{stdout}\n{stderr}").to_ascii_lowercase();
     if all.contains("not logged in") || all.contains("login") || all.contains("sign in") {
-        return "Not signed in to Kiro CLI (run `kiro-cli login`)".into();
+        return NOT_SIGNED_IN.into();
     }
     let first = clean(stderr)
         .lines()
@@ -231,7 +233,7 @@ mod tests {
 
     #[test]
     fn failure_reasons() {
-        assert!(failure_reason("", "error: You are not logged in").contains("kiro-cli login"));
+        assert_eq!(failure_reason("", "error: You are not logged in"), NOT_SIGNED_IN);
         assert_eq!(failure_reason("", "\u{1b}[31mboom\u{1b}[0m\nmore"), "boom");
         assert_eq!(failure_reason("", ""), "kiro-cli /usage failed");
     }

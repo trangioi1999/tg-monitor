@@ -138,6 +138,8 @@ pub fn run(data_dir: &Path, args: &[String]) -> i32 {
         .iter()
         .position(|a| a == "--chain")
         .map(|i| args[i + 1..].join(" "))
+        // Set up by Connect: the user's previous status line command, saved to a file.
+        .or_else(|| std::fs::read_to_string(data_dir.join(super::connect::CHAIN_FILE)).ok())
         .filter(|c| !c.trim().is_empty());
     let mut stdout = std::io::stdout().lock();
     match chain {
@@ -160,9 +162,20 @@ pub fn run(data_dir: &Path, args: &[String]) -> i32 {
 fn run_chained(command: &str, stdin: &[u8]) -> Option<Vec<u8>> {
     use std::process::{Command, Stdio};
     let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
-        c
+        // Claude Code on Windows runs commands with Git Bash, so a status line written
+        // for it (e.g. `~/.claude/statusline.sh`) needs bash; cmd is the fallback.
+        match windows_bash() {
+            Some(bash) => {
+                let mut c = Command::new(bash);
+                c.args(["-c", command]);
+                c
+            }
+            None => {
+                let mut c = Command::new("cmd");
+                c.args(["/C", command]);
+                c
+            }
+        }
     } else {
         let mut c = Command::new("sh");
         c.args(["-c", command]);
@@ -181,15 +194,28 @@ fn run_chained(command: &str, stdin: &[u8]) -> Option<Vec<u8>> {
     Some(out.stdout)
 }
 
+/// Git Bash: the path Claude Code is told to use, else Git for Windows' default location.
+fn windows_bash() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH").map(std::path::PathBuf::from)
+        && p.is_file()
+    {
+        return Some(p);
+    }
+    ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"].iter().find_map(|var| {
+        let base = std::path::PathBuf::from(std::env::var_os(var)?);
+        [
+            base.join("Git").join("bin").join("bash.exe"),
+            base.join("Programs").join("Git").join("bin").join("bash.exe"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+    })
+}
+
 /// The `statusLine` snippet the user adds to `~/.claude/settings.json`.
 pub fn settings_snippet(exe: &Path) -> String {
-    let exe = exe.display().to_string();
-    let command = if exe.contains(' ') {
-        format!("\"{exe}\" statusline")
-    } else {
-        format!("{exe} statusline")
-    };
-    let value = serde_json::json!({ "statusLine": { "type": "command", "command": command } });
+    let value =
+        serde_json::json!({ "statusLine": { "type": "command", "command": super::connect::bridge_command(exe) } });
     serde_json::to_string_pretty(&value).unwrap_or_default()
 }
 

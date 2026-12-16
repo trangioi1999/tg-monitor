@@ -9,23 +9,33 @@ pub mod usage;
 use std::time::{Duration, Instant, SystemTime};
 
 use super::cli::{CliJob, JobResult, locate};
-use super::{Descriptor, Provider, UsageContext};
-use crate::core::state::{ProviderId, UsageState};
+use super::{Descriptor, InstallHints, Provider, UsageContext};
+use crate::core::state::{ProviderId, SetupAction, UsageState};
 use crate::monitor::process::MatchRules;
 
 pub static DESCRIPTOR: Descriptor = Descriptor {
     id: ProviderId::Kiro,
     display_name: "Kiro",
     rules: MatchRules {
-        names: &["kiro-cli", "kiro-cli-chat"],
+        // Kiro CLI, and the Kiro IDE (`Kiro.exe`, `Kiro.app/Contents/MacOS/Kiro`). The IDE's
+        // helper processes are its children, so each open IDE counts once.
+        names: &["kiro-cli", "kiro-cli-chat", "kiro"],
         exe_contains: &[],
         script_contains: &[],
-        // The Kiro IDE is a separate product from the CLI.
-        exclude_exe_contains: &["kiro.app/", "/programs/kiro/"],
+        exclude_exe_contains: &[],
+    },
+    install: InstallHints {
+        commands: &["kiro-cli"],
+        apps: &["Kiro"],
+        home_markers: &[".kiro"],
     },
 };
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
+/// After a failed sign-in check, look again soon so the row updates once the user signs in.
+const SIGN_IN_RETRY: Duration = Duration::from_secs(60);
+/// Shown when Kiro is on this machine but the CLI, the only usage source, is not.
+pub const CLI_MISSING: &str = "Credits need Kiro CLI.";
 /// When no Kiro session is running, usage changes rarely, so query less often.
 const IDLE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
@@ -34,6 +44,7 @@ pub struct KiroProvider {
     next_due: Instant,
     force: bool,
     last: Option<UsageState>,
+    setup: Option<SetupAction>,
 }
 
 impl KiroProvider {
@@ -43,6 +54,7 @@ impl KiroProvider {
             next_due: Instant::now(),
             force: true,
             last: None,
+            setup: None,
         }
     }
 
@@ -96,6 +108,11 @@ impl Provider for KiroProvider {
             let result = job.poll()?;
             self.job = None;
             let state = self.finish(result, ctx.now);
+            self.setup = None;
+            if state == UsageState::Unavailable(usage::NOT_SIGNED_IN.into()) {
+                self.setup = Some(SetupAction::SignInKiro);
+                self.next_due = Instant::now() + SIGN_IN_RETRY;
+            }
             return self.report(state);
         }
         let now = Instant::now();
@@ -111,7 +128,8 @@ impl Provider for KiroProvider {
         self.next_due = now + interval;
 
         let Some(cli) = locate("kiro-cli", ctx.cli_path) else {
-            return self.report(UsageState::Unavailable("kiro-cli not found".into()));
+            self.setup = Some(SetupAction::InstallKiroCli);
+            return self.report(UsageState::Unavailable(CLI_MISSING.into()));
         };
         match CliJob::spawn(&cli, &["chat", "--no-interactive", "/usage"], QUERY_TIMEOUT) {
             Ok(job) => {
@@ -135,6 +153,10 @@ impl Provider for KiroProvider {
     fn is_busy(&self) -> bool {
         self.job.is_some()
     }
+
+    fn setup(&self) -> Option<SetupAction> {
+        self.setup
+    }
 }
 
 #[cfg(test)]
@@ -153,10 +175,8 @@ mod tests {
             running: false,
         };
         let mut p = KiroProvider::new();
-        assert_eq!(
-            p.poll_usage(&ctx),
-            Some(UsageState::Unavailable("kiro-cli not found".into()))
-        );
+        assert_eq!(p.poll_usage(&ctx), Some(UsageState::Unavailable(CLI_MISSING.into())));
+        assert_eq!(p.setup(), Some(SetupAction::InstallKiroCli));
         p.request_refresh();
         assert_eq!(p.poll_usage(&ctx), None);
     }
@@ -172,7 +192,12 @@ mod tests {
         let r = &DESCRIPTOR.rules;
         assert!(r.matches(&info("kiro-cli", "/users/a/.local/bin/kiro-cli"), &[]));
         assert!(r.matches(&info("kiro-cli-chat", "c:/users/a/.local/bin/kiro-cli-chat.exe"), &[]));
-        assert!(!r.matches(&info("kiro", "/applications/kiro.app/contents/macos/kiro"), &[]));
+        assert!(r.matches(&info("kiro", "/applications/kiro.app/contents/macos/kiro"), &[]));
+        assert!(r.matches(&info("kiro", "c:/users/a/appdata/local/programs/kiro/kiro.exe"), &[]));
+        assert!(!r.matches(
+            &info("kiro helper (renderer)", "/applications/kiro.app/contents/frameworks/x"),
+            &[]
+        ));
     }
 
     #[cfg(unix)]

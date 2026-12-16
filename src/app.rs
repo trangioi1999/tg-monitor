@@ -3,6 +3,7 @@
 //! Keeping this pure makes the window behaviour unit-testable.
 
 use crate::core::config::WindowMode;
+use crate::core::state::ProviderId;
 use crate::ui::scene::{Hit, Scene};
 
 /// Movement (logical px) that turns a press into a drag.
@@ -15,8 +16,9 @@ pub enum Action {
     /// Hand the drag over to the OS window manager (button still held).
     StartDrag,
     SetMode(WindowMode),
-    Hide,
     ShowSettingsMenu,
+    /// Run the setup action offered on this provider's row (Connect, Sign in, …).
+    Setup(ProviderId),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -90,7 +92,7 @@ impl Controller {
         match (hit, self.mode) {
             (Some(Hit::Settings), _) => Some(Action::ShowSettingsMenu),
             (Some(Hit::Minimize), _) => self.set_mode(WindowMode::Compact),
-            (Some(Hit::Close), _) => Some(Action::Hide),
+            (Some(Hit::Setup(id)), _) => Some(Action::Setup(id)),
             (Some(Hit::Expand), _) | (None, WindowMode::Compact) => self.set_mode(WindowMode::Expanded),
             (None, WindowMode::Expanded) => None,
         }
@@ -145,13 +147,13 @@ mod tests {
         let (exp, comp) = scenes();
         let mut c = Controller::new(WindowMode::Expanded);
         assert_eq!(
-            click(&mut c, &exp, exp.width - 64.0, 28.0),
+            click(&mut c, &exp, exp.width - 21.0, 18.0),
             Some(Action::SetMode(WindowMode::Compact))
         );
         assert_eq!(c.mode, WindowMode::Compact);
         // Clicking anywhere on the pill expands it ("click to expand").
         assert_eq!(
-            click(&mut c, &comp, 40.0, 23.0),
+            click(&mut c, &comp, 20.0, 16.0),
             Some(Action::SetMode(WindowMode::Expanded))
         );
         assert_eq!(c.mode, WindowMode::Expanded);
@@ -161,13 +163,12 @@ mod tests {
     fn buttons() {
         let (exp, _) = scenes();
         let mut c = Controller::new(WindowMode::Expanded);
-        assert_eq!(click(&mut c, &exp, exp.width - 30.0, 28.0), Some(Action::Hide));
         assert_eq!(
-            click(&mut c, &exp, exp.width - 98.0, 28.0),
+            click(&mut c, &exp, exp.width - 47.0, 18.0),
             Some(Action::ShowSettingsMenu)
         );
         assert_eq!(
-            click(&mut c, &exp, 120.0, 150.0),
+            click(&mut c, &exp, 120.0, 50.0),
             None,
             "body click in expanded mode does nothing"
         );
@@ -189,9 +190,9 @@ mod tests {
     fn press_and_release_on_different_targets_is_ignored() {
         let (exp, _) = scenes();
         let mut c = Controller::new(WindowMode::Expanded);
-        c.pointer_moved(exp.width - 30.0, 28.0, &exp);
+        c.pointer_moved(exp.width - 21.0, 18.0, &exp);
         c.pointer_down(&exp);
-        c.cursor = (exp.width - 64.0, 28.0); // moved within threshold onto another button
+        c.cursor = (exp.width - 47.0, 18.0); // moved within threshold onto another button
         assert_eq!(c.pointer_up(&exp), None);
     }
 
@@ -199,9 +200,9 @@ mod tests {
     fn hover_tracking() {
         let (exp, _) = scenes();
         let mut c = Controller::new(WindowMode::Expanded);
-        assert_eq!(c.pointer_moved(exp.width - 30.0, 28.0, &exp), Some(Action::Redraw));
-        assert_eq!(c.hover, Some(Hit::Close));
-        assert_eq!(c.pointer_moved(exp.width - 31.0, 28.0, &exp), None);
+        assert_eq!(c.pointer_moved(exp.width - 21.0, 18.0, &exp), Some(Action::Redraw));
+        assert_eq!(c.hover, Some(Hit::Minimize));
+        assert_eq!(c.pointer_moved(exp.width - 22.0, 18.0, &exp), None);
         assert_eq!(c.pointer_left(), Some(Action::Redraw));
         assert_eq!(c.hover, None);
     }

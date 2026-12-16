@@ -15,9 +15,13 @@ Codex CLI and Gemini CLI.
 | Provider | Activity (local processes) | Account usage |
 |---|---|---|
 | Claude Code | sessions running | 5-hour and weekly limits (and spend limit) from Claude Code's documented status line data |
-| Kiro CLI | sessions running | monthly credits from `kiro-cli chat --no-interactive /usage` |
+| Kiro (CLI or IDE) | sessions running | monthly credits from `kiro-cli chat --no-interactive /usage` |
 | Codex CLI | sessions running | Unavailable: no supported usage source |
 | Gemini CLI | sessions running | Unavailable: no supported usage source |
+
+Only tools found on the machine are shown: installed (on PATH, or as an app such as
+`Kiro.app` / `Programs\Kiro`), used before (`~/.claude.json`, `~/.kiro`, `~/.codex`,
+`~/.gemini`), or running now.
 
 Process activity and account usage are kept separate. Usage figures always come
 from the provider's own data. When that data cannot be read, the widget says
@@ -59,33 +63,38 @@ packaging/macos/bundle.sh target/release/ai-monitor dist/AI-Monitor.app
   - launch at login
   - size
   - refresh now
-  - Claude usage setup
+  - connect / disconnect Claude usage
   - open data folder
   - quit
 - **Ctrl+Alt+M** shows or hides the widget.
-- **✕** hides the widget. Quit from the tray / menu bar.
+- To hide the widget, use the tray / menu bar or Ctrl+Alt+M. Quit from the tray / menu bar.
+- The footer shows **AI Monitor's own** RAM and CPU, not the whole machine's.
 
-### Claude usage setup
+### Claude usage: Connect
 
-Claude Code passes rate-limit data to its
-[status line command](https://code.claude.com/docs/en/statusline), but only for Pro/Max plans, after the first response of a session.
-AI Monitor includes a small bridge that records the data. Add this to
-`~/.claude/settings.json`, merging it with your existing settings:
+Claude Code passes rate-limit data only to its
+[status line command](https://code.claude.com/docs/en/statusline), and only for Pro/Max plans,
+after the first reply of a session. Click **Connect** on the Claude row (or
+**Connect Claude usage…** in the tray menu). After you confirm, AI Monitor makes these changes:
 
-```json
-{ "statusLine": { "type": "command", "command": "/Applications/ai-monitor-macos-arm64.app/Contents/MacOS/ai-monitor statusline" } }
-```
+- it saves a backup to `~/.claude/settings.json.ai-monitor-backup`;
+- it sets only the `statusLine` command in `~/.claude/settings.json` to its bridge
+  (`"<path to ai-monitor>" statusline`);
+- if you already had a status line, its command is saved and the bridge keeps running it,
+  so your status line looks the same.
 
-On Windows, use the path to `ai-monitor-windows-x64.exe`. The tray item
-**Set up Claude usage…** writes this snippet with the correct path for your machine.
+Your limits appear after your next reply in Claude Code. **Disconnect Claude usage…** in the
+tray menu restores your previous status line. If the settings file is not plain JSON,
+nothing is changed and the manual steps are shown instead.
 
-Already have a status line? Keep it and add `--chain "<your previous command>"`.
-AI Monitor never edits Claude's settings, never reads Claude credentials, and stores only
-the percentages and reset times in `claude-usage.json` in its data folder.
+AI Monitor never reads Claude credentials. It stores only the percentages and reset times,
+in `claude-usage.json` in its data folder.
 
 ### Kiro usage
 
-Install Kiro CLI and sign in (`kiro-cli login`). AI Monitor runs
+Credits come from Kiro CLI. If Kiro is on the machine but the CLI is not, the row shows
+**Get CLI**, which opens the install guide. If the CLI is not signed in, **Sign in** opens
+`kiro-cli login` in a terminal. AI Monitor runs
 `kiro-cli chat --no-interactive /usage`:
 - every 5 minutes while a Kiro session is running;
 - at most every 30 minutes otherwise.

@@ -106,3 +106,54 @@ pub fn font_specs() -> (Vec<FontSpec>, Vec<FontSpec>) {
         ],
     )
 }
+
+fn show_alert(title: &str, message: &str, buttons: &[&str]) -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSApplication};
+    use objc2_foundation::NSString;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(message));
+    for b in buttons {
+        alert.addButtonWithTitle(&NSString::from_str(b));
+    }
+    // An accessory app is not active, so bring the alert to the front.
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    alert.runModal() == NSAlertFirstButtonReturn
+}
+
+/// A question with a confirm and a Cancel button. Returns true when confirmed.
+pub fn confirm(title: &str, message: &str, ok_label: &str) -> bool {
+    show_alert(title, message, &[ok_label, "Cancel"])
+}
+
+/// An information or error message with an OK button.
+pub fn alert(title: &str, message: &str) {
+    show_alert(title, message, &["OK"]);
+}
+
+/// Runs an interactive command (e.g. `kiro-cli login`) in Terminal, through a
+/// `.command` script in the data folder.
+pub fn run_in_terminal(program: &Path, args: &[&str], data_dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let mut line = quote(&program.to_string_lossy());
+    for a in args {
+        line.push(' ');
+        line.push_str(&quote(a));
+    }
+    let script = data_dir.join("run-in-terminal.command");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\n{line}\necho\necho 'Done. You can close this window.'\n"),
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    std::process::Command::new("/usr/bin/open")
+        .arg(&script)
+        .spawn()
+        .map(|_| ())
+}

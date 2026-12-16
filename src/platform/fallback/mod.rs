@@ -26,6 +26,20 @@ pub mod system {
 
     pub fn open_path(_path: &std::path::Path) {}
 
+    pub fn confirm(_title: &str, _message: &str, _ok_label: &str) -> bool {
+        false
+    }
+
+    pub fn alert(_title: &str, _message: &str) {}
+
+    pub fn run_in_terminal(
+        _program: &std::path::Path,
+        _args: &[&str],
+        _data_dir: &std::path::Path,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::other("not supported on this OS"))
+    }
+
     pub fn utc_offset_secs() -> i32 {
         0
     }
@@ -55,6 +69,10 @@ pub mod system {
 
 pub mod process {
     use std::path::PathBuf;
+
+    pub fn app_installed(_name: &str) -> bool {
+        false
+    }
 
     pub fn cli_search_dirs() -> Vec<PathBuf> {
         let mut dirs = vec![PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin")];

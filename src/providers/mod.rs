@@ -13,13 +13,42 @@ pub mod kiro;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use crate::core::state::{ProviderId, UsageState};
+use crate::core::state::{ProviderId, SetupAction, UsageState};
 use crate::monitor::process::MatchRules;
 
 pub struct Descriptor {
     pub id: ProviderId,
     pub display_name: &'static str,
     pub rules: MatchRules,
+    pub install: InstallHints,
+}
+
+/// How to tell that a tool is on this machine even when it is not running.
+pub struct InstallHints {
+    /// Command names searched on PATH and in the usual install folders.
+    pub commands: &'static [&'static str],
+    /// Desktop app names (`<name>.app` on macOS, `Programs\<name>\<name>.exe` on Windows).
+    pub apps: &'static [&'static str],
+    /// Files or folders in the home directory that the tool creates on first use.
+    pub home_markers: &'static [&'static str],
+}
+
+/// True when the tool is installed or has been used on this machine.
+pub fn is_installed(d: &Descriptor, cli_path: Option<&str>) -> bool {
+    if cli_path.is_some_and(|p| std::path::Path::new(p).is_file()) {
+        return true;
+    }
+    if d.install.commands.iter().any(|c| cli::locate(c, None).is_some()) {
+        return true;
+    }
+    if d.install
+        .apps
+        .iter()
+        .any(|a| crate::platform::process::app_installed(a))
+    {
+        return true;
+    }
+    crate::platform::home_dir().is_some_and(|home| d.install.home_markers.iter().any(|m| home.join(m).exists()))
 }
 
 /// Inputs a provider needs to refresh its usage. It is built by the scheduler each tick.
@@ -48,6 +77,11 @@ pub trait Provider: Send {
     /// result shows promptly.
     fn is_busy(&self) -> bool {
         false
+    }
+
+    /// An action the user can take to make usage available (shown as a button).
+    fn setup(&self) -> Option<SetupAction> {
+        None
     }
 
     /// Stop any background work (e.g. kill a running CLI query).

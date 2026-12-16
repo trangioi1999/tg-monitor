@@ -1,11 +1,10 @@
 //! Vector icons drawn in a unit square and scaled to the target rect.
-//! Provider marks are simplified, original glyphs used only to identify each tool.
+//! Provider logos are in `logos.rs`.
 
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 use super::scene::{IconKind, Rect};
 use super::theme::{self, Rgba};
-use crate::core::state::ProviderId;
 
 fn paint(color: Rgba) -> Paint<'static> {
     let mut p = Paint {
@@ -59,49 +58,6 @@ fn sparkle() -> Option<Path> {
     pb.finish()
 }
 
-fn burst() -> Option<Path> {
-    let mut pb = PathBuilder::new();
-    for i in 0..12 {
-        let a = (i as f32 * 30.0 + 8.0).to_radians();
-        let outer = if i % 2 == 0 { 0.47 } else { 0.40 };
-        pb.move_to(0.5 + a.cos() * 0.1, 0.5 + a.sin() * 0.1);
-        pb.line_to(0.5 + a.cos() * outer, 0.5 + a.sin() * outer);
-    }
-    pb.finish()
-}
-
-fn ghost() -> Option<Path> {
-    let mut pb = PathBuilder::new();
-    pb.move_to(0.18, 0.92);
-    pb.line_to(0.18, 0.46);
-    pb.cubic_to(0.18, 0.2, 0.33, 0.06, 0.5, 0.06);
-    pb.cubic_to(0.67, 0.06, 0.82, 0.2, 0.82, 0.46);
-    pb.line_to(0.82, 0.92);
-    pb.line_to(0.71, 0.83);
-    pb.line_to(0.61, 0.92);
-    pb.line_to(0.5, 0.83);
-    pb.line_to(0.39, 0.92);
-    pb.line_to(0.29, 0.83);
-    pb.close();
-    pb.finish()
-}
-
-fn hexagon() -> Option<Path> {
-    let pts: Vec<(f32, f32)> = (0..=6)
-        .map(|k| {
-            let a = (30.0 + 60.0 * k as f32).to_radians();
-            (0.5 + 0.4 * a.cos(), 0.5 + 0.4 * a.sin())
-        })
-        .collect();
-    let mut pb = PathBuilder::new();
-    pb.move_to(pts[0].0, pts[0].1);
-    for q in &pts[1..] {
-        pb.line_to(q.0, q.1);
-    }
-    pb.close();
-    pb.finish()
-}
-
 pub fn draw(pm: &mut Pixmap, kind: IconKind, rect: Rect, color: Rgba) {
     let r = rect;
     match kind {
@@ -110,35 +66,7 @@ pub fn draw(pm: &mut Pixmap, kind: IconKind, rect: Rect, color: Rgba) {
                 fill(pm, &p, r, color);
             }
         }
-        IconKind::Provider(ProviderId::Claude) => {
-            if let Some(p) = burst() {
-                stroke(pm, &p, r, color, 0.1);
-            }
-        }
-        IconKind::Provider(ProviderId::Kiro) => {
-            if let Some(p) = ghost() {
-                fill(pm, &p, r, color);
-            }
-            let eye = theme::BACKGROUND.with_alpha(255);
-            for cx in [0.4, 0.6] {
-                if let Some(p) = circle(cx, 0.44, 0.065) {
-                    fill(pm, &p, r, eye);
-                }
-            }
-        }
-        IconKind::Provider(ProviderId::Codex) => {
-            if let Some(p) = hexagon() {
-                stroke(pm, &p, r, color, 0.11);
-            }
-            if let Some(p) = polyline(&[(0.38, 0.4), (0.48, 0.5), (0.38, 0.6)]) {
-                stroke(pm, &p, r, color, 0.08);
-            }
-        }
-        IconKind::Provider(ProviderId::Gemini) => {
-            if let Some(p) = sparkle() {
-                fill(pm, &p, r, color);
-            }
-        }
+        IconKind::Provider(id) => super::logos::draw(pm, id, r),
         IconKind::Gear => {
             if let Some(p) = circle(0.5, 0.5, 0.27) {
                 stroke(pm, &p, r, color, 0.1);
@@ -161,23 +89,8 @@ pub fn draw(pm: &mut Pixmap, kind: IconKind, rect: Rect, color: Rgba) {
                 stroke(pm, &p, r, color, 0.09);
             }
         }
-        IconKind::Close => {
-            let mut pb = PathBuilder::new();
-            pb.move_to(0.24, 0.24);
-            pb.line_to(0.76, 0.76);
-            pb.move_to(0.76, 0.24);
-            pb.line_to(0.24, 0.76);
-            if let Some(p) = pb.finish() {
-                stroke(pm, &p, r, color, 0.09);
-            }
-        }
         IconKind::ChevronDown => {
             if let Some(p) = polyline(&[(0.25, 0.4), (0.5, 0.65), (0.75, 0.4)]) {
-                stroke(pm, &p, r, color, 0.1);
-            }
-        }
-        IconKind::ChevronRight => {
-            if let Some(p) = polyline(&[(0.4, 0.25), (0.65, 0.5), (0.4, 0.75)]) {
                 stroke(pm, &p, r, color, 0.1);
             }
         }
@@ -199,26 +112,6 @@ pub fn draw(pm: &mut Pixmap, kind: IconKind, rect: Rect, color: Rgba) {
                 stroke(pm, &p, r, color, 0.075);
             }
         }
-        IconKind::Pulse => {
-            if let Some(p) = polyline(&[
-                (0.04, 0.55),
-                (0.28, 0.55),
-                (0.38, 0.25),
-                (0.56, 0.85),
-                (0.66, 0.5),
-                (0.96, 0.5),
-            ]) {
-                stroke(pm, &p, r, color, 0.085);
-            }
-        }
-        IconKind::Clock => {
-            if let Some(p) = circle(0.5, 0.5, 0.42) {
-                stroke(pm, &p, r, color, 0.09);
-            }
-            if let Some(p) = polyline(&[(0.5, 0.24), (0.5, 0.5), (0.68, 0.62)]) {
-                stroke(pm, &p, r, color, 0.09);
-            }
-        }
     }
 }
 
@@ -229,11 +122,7 @@ pub fn tray_icon_rgba(size: u32, template: bool) -> Vec<u8> {
         return vec![0; (size * size * 4) as usize];
     };
     let s = size as f32;
-    let color = if template {
-        Rgba::rgb(0, 0, 0)
-    } else {
-        theme::CLAUDE_LIGHT
-    };
+    let color = if template { Rgba::rgb(0, 0, 0) } else { theme::CLAUDE };
     draw(
         &mut pm,
         IconKind::AppLogo,
@@ -252,6 +141,7 @@ pub fn tray_icon_rgba(size: u32, template: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::state::ProviderId;
 
     #[test]
     fn every_icon_draws_something() {
@@ -263,12 +153,8 @@ mod tests {
             IconKind::Provider(ProviderId::Gemini),
             IconKind::Gear,
             IconKind::Minus,
-            IconKind::Close,
             IconKind::ChevronDown,
-            IconKind::ChevronRight,
             IconKind::Chip,
-            IconKind::Pulse,
-            IconKind::Clock,
         ];
         for k in kinds {
             let mut pm = Pixmap::new(32, 32).unwrap();

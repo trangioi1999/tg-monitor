@@ -26,3 +26,14 @@ pub fn configure_background_command(cmd: &mut std::process::Command) {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
+
+/// A desktop app installed per user or machine-wide, e.g. `Programs\Kiro\Kiro.exe`.
+pub fn app_installed(name: &str) -> bool {
+    let exe = format!("{name}.exe");
+    ["LOCALAPPDATA", "ProgramFiles"].iter().any(|var| {
+        std::env::var_os(var).is_some_and(|base| {
+            let base = PathBuf::from(base);
+            base.join("Programs").join(name).join(&exe).is_file() || base.join(name).join(&exe).is_file()
+        })
+    })
+}

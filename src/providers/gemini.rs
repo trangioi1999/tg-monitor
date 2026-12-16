@@ -1,6 +1,6 @@
 //! Gemini CLI provider: session detection only. No official usage source is known yet.
 
-use super::{Descriptor, Provider, UsageContext};
+use super::{Descriptor, InstallHints, Provider, UsageContext};
 use crate::core::state::{ProviderId, UsageState};
 use crate::monitor::process::MatchRules;
 
@@ -12,6 +12,11 @@ pub static DESCRIPTOR: Descriptor = Descriptor {
         exe_contains: &["/@google/gemini-cli/"],
         script_contains: &["@google/gemini-cli"],
         exclude_exe_contains: &[],
+    },
+    install: InstallHints {
+        commands: &["gemini"],
+        apps: &[],
+        home_markers: &[".gemini"],
     },
 };
 

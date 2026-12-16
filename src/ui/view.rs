@@ -4,7 +4,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::core::config::Settings;
-use crate::core::state::{ProviderId, ProviderStatus, Snapshot, UsagePeriod, UsageState, UsageWindow};
+use crate::core::state::{ProviderId, ProviderStatus, SetupAction, Snapshot, UsagePeriod, UsageState, UsageWindow};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowStatus {
@@ -33,6 +33,8 @@ pub struct RowView {
     pub bars: Vec<BarView>,
     /// A dim line under the bars (reset countdown, or why usage is unavailable).
     pub note: Option<String>,
+    /// A button on the row that makes usage available (Connect, Sign in, …).
+    pub setup: Option<SetupAction>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,7 +50,6 @@ pub struct CompactView {
     pub percentage: Option<String>,
     pub fraction: Option<f32>,
     pub bar_percentage: f64,
-    pub memory: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,8 +64,9 @@ pub struct ViewModel {
     pub tooltip: String,
 }
 
-/// Providers that always get a full row (the ones with a usage source).
-const PINNED: [ProviderId; 2] = [ProviderId::Claude, ProviderId::Kiro];
+/// Providers with a usage source: once found on the machine they get a full row,
+/// even when idle, so their limits stay visible.
+const WITH_USAGE: [ProviderId; 2] = [ProviderId::Claude, ProviderId::Kiro];
 
 pub fn format_memory(bytes: u64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);
@@ -73,10 +75,6 @@ pub fn format_memory(bytes: u64) -> String {
     } else {
         format!("{mb:.1} MB").replace(".0 MB", " MB")
     }
-}
-
-pub fn format_memory_short(bytes: u64) -> String {
-    format!("{:.0}MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 pub fn format_cpu(percent: f32) -> String {
@@ -162,10 +160,16 @@ fn row_for(p: &ProviderStatus, now: SystemTime) -> RowView {
                         _ => w.label,
                     };
                     countdown_to(w, now)
-                        .map(|c| format!("{short} resets in {c}"))
-                        .or_else(|| w.reset_label.as_ref().map(|d| format!("Resets on {d}")))
+                        .map(|c| (short, c))
+                        .or_else(|| w.reset_label.as_ref().map(|d| ("", d.clone())))
                 })
                 .take(2)
+                .enumerate()
+                .map(|(k, (short, c))| match (k, short) {
+                    (_, "") => format!("Resets on {c}"),
+                    (0, _) => format!("{short} resets in {c}"),
+                    _ => format!("{short} in {c}"),
+                })
                 .collect();
             let mut note = resets.join(" · ");
             if let Some(plan) = plan {
@@ -182,6 +186,7 @@ fn row_for(p: &ProviderStatus, now: SystemTime) -> RowView {
                 (!note.is_empty()).then_some(note),
             )
         }
+        UsageState::Unavailable(reason) if p.setup.is_some() => ("".into(), "".into(), vec![], Some(reason.clone())),
         UsageState::Unavailable(reason) => ("—".into(), "Unavailable".into(), vec![], Some(reason.clone())),
         UsageState::NotChecked => ("—".into(), "Checking…".into(), vec![], None),
     };
@@ -193,6 +198,7 @@ fn row_for(p: &ProviderStatus, now: SystemTime) -> RowView {
         caption,
         bars,
         note,
+        setup: p.setup,
     }
 }
 
@@ -221,12 +227,12 @@ impl ViewModel {
     pub fn build(snapshot: &Snapshot, settings: &Settings, now: SystemTime, utc_offset_secs: i32) -> ViewModel {
         let mut rows = Vec::new();
         let mut idle = Vec::new();
+        // Only tools found on this machine (installed, used before, or running) are shown.
         for p in &snapshot.providers {
-            let full =
-                PINNED.contains(&p.id) || p.activity.is_running() || matches!(p.usage, UsageState::Available { .. });
-            if full {
+            let has_usage = matches!(p.usage, UsageState::Available { .. });
+            if p.activity.is_running() || has_usage || (p.installed && WITH_USAGE.contains(&p.id)) {
                 rows.push(row_for(p, now));
-            } else {
+            } else if p.installed {
                 idle.push(p);
             }
         }
@@ -235,7 +241,13 @@ impl ViewModel {
             names: idle.iter().map(|p| p.display_name).collect::<Vec<_>>().join(" · "),
         });
 
-        let primary_id = ProviderId::from_key(&settings.primary_provider).unwrap_or(ProviderId::Claude);
+        // The pill shows the preferred provider when it is on this machine, else the first shown.
+        let preferred = ProviderId::from_key(&settings.primary_provider).unwrap_or(ProviderId::Claude);
+        let primary_id = if rows.iter().any(|r| r.id == preferred) {
+            preferred
+        } else {
+            rows.first().map(|r| r.id).unwrap_or(preferred)
+        };
         let primary = snapshot.provider(primary_id).or(snapshot.providers.first());
         let primary_window = primary.and_then(|p| p.usage.primary());
         let compact = CompactView {
@@ -244,7 +256,6 @@ impl ViewModel {
             percentage: primary_window.map(|w| format_percentage(w.percentage)),
             fraction: primary_window.map(|w| (w.percentage / 100.0).clamp(0.0, 1.0) as f32),
             bar_percentage: primary_window.map(|w| w.percentage).unwrap_or(0.0),
-            memory: format_memory_short(snapshot.metrics.memory_bytes),
         };
 
         let last_sync = snapshot
@@ -257,10 +268,22 @@ impl ViewModel {
             .max();
 
         let mut tooltip = format!("AI Monitor: {} active", snapshot.total_active());
-        for p in &snapshot.providers {
+        for p in snapshot
+            .providers
+            .iter()
+            .filter(|p| p.installed || p.activity.is_running())
+        {
             tooltip.push('\n');
             tooltip.push_str(&tooltip_line(p, now));
         }
+        if let Some(t) = last_sync {
+            tooltip.push_str(&format!("\nUsage updated at {}", format_clock(t, utc_offset_secs)));
+        }
+        tooltip.push_str(&format!(
+            "\nAI Monitor itself: {} RAM, {} CPU",
+            format_memory(snapshot.metrics.memory_bytes),
+            format_cpu(snapshot.metrics.cpu_percent)
+        ));
 
         ViewModel {
             active_total: snapshot.total_active(),
@@ -290,6 +313,8 @@ mod tests {
                 active_sessions: sessions,
             },
             usage,
+            installed: true,
+            setup: None,
             last_updated: None,
         }
     }
@@ -311,7 +336,6 @@ mod tests {
     fn formatting() {
         assert_eq!(format_memory(22 * 1024 * 1024), "22 MB");
         assert_eq!(format_memory(22 * 1024 * 1024 + 300 * 1024), "22.3 MB");
-        assert_eq!(format_memory_short(22 * 1024 * 1024), "22MB");
         assert_eq!(format_cpu(0.42), "0.4%");
         assert_eq!(format_cpu(12.6), "13%");
         assert_eq!(format_percentage(67.6), "68%");
@@ -372,7 +396,6 @@ mod tests {
         assert_eq!((kiro.headline.as_str(), kiro.caption.as_str()), ("—", "Unavailable"));
         assert_eq!(vm.idle_group.as_ref().unwrap().names, "Codex · Gemini CLI");
         assert_eq!(vm.compact.percentage.as_deref(), Some("68%"));
-        assert_eq!(vm.compact.memory, "22MB");
         assert_eq!(vm.memory, "22 MB");
         assert!(vm.tooltip.contains("Claude: 2 sessions; 5-hour 68% (resets in 2h 14m)"));
     }
@@ -392,6 +415,27 @@ mod tests {
         // Compact falls back to the first provider, without inventing a percentage.
         assert_eq!(vm.compact.provider, ProviderId::Codex);
         assert_eq!(vm.compact.percentage, None);
+    }
+
+    #[test]
+    fn tools_not_on_this_machine_are_hidden() {
+        let now = SystemTime::now();
+        let mut kiro = status(ProviderId::Kiro, "Kiro", 0, UsageState::Unavailable("x".into()));
+        kiro.installed = false;
+        let mut gemini = status(ProviderId::Gemini, "Gemini CLI", 0, UsageState::Unavailable("x".into()));
+        gemini.installed = false;
+        let mut claude = status(ProviderId::Claude, "Claude", 0, UsageState::Unavailable("n".into()));
+        claude.setup = Some(SetupAction::ConnectClaude);
+        let snap = Snapshot::empty(vec![
+            claude,
+            kiro,
+            status(ProviderId::Codex, "Codex", 0, UsageState::Unavailable("x".into())),
+            gemini,
+        ]);
+        let vm = ViewModel::build(&snap, &Settings::default(), now, 0);
+        assert_eq!(vm.rows.iter().map(|r| r.id).collect::<Vec<_>>(), [ProviderId::Claude]);
+        assert_eq!(vm.rows[0].setup, Some(SetupAction::ConnectClaude));
+        assert_eq!(vm.idle_group.as_ref().unwrap().ids, [ProviderId::Codex]);
     }
 
     #[test]

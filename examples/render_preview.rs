@@ -29,6 +29,8 @@ fn demo_snapshot(now: SystemTime) -> Snapshot {
         display_name: name,
         activity: Activity { active_sessions: n },
         usage,
+        installed: true,
+        setup: None,
         last_updated: Some(now),
     };
     Snapshot {
@@ -112,9 +114,25 @@ fn main() {
     let s_comp = scene::build(WindowMode::Compact, &vm, None, &text);
     let comp = renderer.render(&s_comp, scale, &mut text).clone();
 
+    // Second panel: first run, before Claude and Kiro are connected.
+    let mut first_run = demo_snapshot(now);
+    first_run.providers[0].usage = UsageState::Unavailable("Not connected. Click Connect.".into());
+    first_run.providers[0].setup = Some(SetupAction::ConnectClaude);
+    first_run.providers[1].usage = UsageState::Unavailable("Not signed in to Kiro CLI.".into());
+    first_run.providers[1].setup = Some(SetupAction::SignInKiro);
+    first_run.providers[3].installed = false;
+    let vm2 = ViewModel::build(&first_run, &settings, now, 0);
+    let s_setup = scene::build(
+        WindowMode::Expanded,
+        &vm2,
+        Some(scene::Hit::Setup(ProviderId::Claude)),
+        &text,
+    );
+    let setup = renderer.render(&s_setup, scale, &mut text).clone();
+
     let pad = (40.0 * scale) as i32;
-    let w = exp.width() + comp.width() + 3 * pad as u32;
-    let h = exp.height() + 2 * pad as u32;
+    let w = exp.width() + setup.width() + comp.width() + 4 * pad as u32;
+    let h = exp.height().max(setup.height()) + 2 * pad as u32;
     let mut canvas = backdrop(w, h);
     canvas.draw_pixmap(
         pad,
@@ -127,6 +145,14 @@ fn main() {
     canvas.draw_pixmap(
         2 * pad + exp.width() as i32,
         pad,
+        setup.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    canvas.draw_pixmap(
+        3 * pad + (exp.width() + setup.width()) as i32,
+        pad,
         comp.as_ref(),
         &PixmapPaint::default(),
         Transform::identity(),
@@ -135,5 +161,6 @@ fn main() {
     canvas.save_png(out.join("preview.png")).unwrap();
     exp.save_png(out.join("expanded.png")).unwrap();
     comp.save_png(out.join("compact.png")).unwrap();
+    setup.save_png(out.join("setup.png")).unwrap();
     println!("wrote {}", out.display());
 }

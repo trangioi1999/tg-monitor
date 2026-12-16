@@ -79,6 +79,8 @@ pub fn initial_statuses(settings: &Settings) -> Vec<ProviderStatus> {
             display_name: d.display_name,
             activity: Activity::default(),
             usage: UsageState::NotChecked,
+            installed: false,
+            setup: None,
             last_updated: None,
         })
         .collect()
@@ -93,7 +95,11 @@ struct Monitor {
     history: History,
     metrics: super::state::SelfMetrics,
     next_scan: Instant,
+    next_install_check: Instant,
 }
+
+/// How often to look for newly installed or removed tools.
+const INSTALL_CHECK: Duration = Duration::from_secs(60);
 
 impl Monitor {
     fn new(settings: Settings, data_dir: PathBuf) -> Monitor {
@@ -110,6 +116,8 @@ impl Monitor {
                 display_name: p.descriptor().display_name,
                 activity: Activity::default(),
                 usage: UsageState::NotChecked,
+                installed: false,
+                setup: None,
                 last_updated: None,
             })
             .collect();
@@ -122,6 +130,15 @@ impl Monitor {
             history,
             metrics: Default::default(),
             next_scan: Instant::now(),
+            next_install_check: Instant::now(),
+        }
+    }
+
+    /// A few `stat` calls per provider: CLI on PATH, app bundle, or its home folder.
+    fn check_installed(&mut self) {
+        for (provider, status) in self.providers.iter().zip(self.statuses.iter_mut()) {
+            let cli_path = self.settings.provider(status.id).cli_path.as_deref();
+            status.installed = crate::providers::is_installed(provider.descriptor(), cli_path);
         }
     }
 
@@ -160,6 +177,7 @@ impl Monitor {
                 status.usage = state;
                 status.last_updated = Some(now);
             }
+            status.setup = provider.setup();
         }
     }
 
@@ -193,6 +211,10 @@ fn run<S: SnapshotSink>(settings: Settings, data_dir: PathBuf, sink: S, rx: Rece
     let mut last: Option<Snapshot> = None;
     loop {
         let now = Instant::now();
+        if now >= m.next_install_check {
+            m.check_installed();
+            m.next_install_check = now + INSTALL_CHECK;
+        }
         if now >= m.next_scan {
             m.scan();
             m.next_scan = now + Duration::from_secs(m.settings.process_scan_secs);
@@ -222,6 +244,7 @@ fn run<S: SnapshotSink>(settings: Settings, data_dir: PathBuf, sink: S, rx: Rece
             Ok(WorkerCommand::RefreshNow) => {
                 m.providers.iter_mut().for_each(|p| p.request_refresh());
                 m.next_scan = Instant::now();
+                m.next_install_check = Instant::now();
             }
             Ok(WorkerCommand::UpdateSettings(s)) => {
                 if s.record_history && !m.history.is_enabled() {

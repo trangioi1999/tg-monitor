@@ -5,7 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::statusline::{BridgeRecord, RateWindow};
 use crate::core::state::{UsagePeriod, UsageSource, UsageState, UsageWindow};
 
-pub const NOT_CONNECTED: &str = "Not connected. Use the tray menu → \"Set up Claude usage…\"";
+pub const NOT_CONNECTED: &str = "Not connected. Click Connect.";
+/// Shown when the status line is set up but Claude Code has not sent data yet.
+pub const WAITING: &str = "Connected. Limits appear after your next reply in Claude Code.";
 
 fn at(secs: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64)
