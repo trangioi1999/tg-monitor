@@ -12,33 +12,83 @@ pub type Response = Result<(u16, String), String>;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-/// One GET running on its own thread.
-pub struct HttpJob {
-    handle: Option<JoinHandle<Response>>,
+/// Work running on its own thread, polled to completion.
+pub struct Job<T> {
+    handle: Option<JoinHandle<T>>,
 }
 
-impl HttpJob {
+/// One GET running on its own thread.
+pub type HttpJob = Job<Response>;
+
+impl<T: Send + 'static> Job<T> {
+    pub fn spawn(f: impl FnOnce() -> T + Send + 'static) -> Job<T> {
+        let handle = std::thread::Builder::new().name("usage-fetch".into()).spawn(f).ok();
+        Job { handle }
+    }
+
+    /// `None` while the work runs; `Some(None)` if the thread could not run.
+    pub fn poll_raw(&mut self) -> Option<Option<T>> {
+        match &self.handle {
+            Some(h) if !h.is_finished() => None,
+            _ => Some(self.handle.take().and_then(|h| h.join().ok())),
+        }
+    }
+}
+
+impl Job<Response> {
     pub fn get(url: String, headers: Vec<(&'static str, String)>) -> HttpJob {
-        let handle = std::thread::Builder::new()
-            .name("usage-http".into())
-            .spawn(move || get_blocking(&url, &headers))
-            .ok();
-        HttpJob { handle }
+        Job::spawn(move || get_blocking(&url, &headers))
     }
 
     /// `None` while the request is in flight.
     pub fn poll(&mut self) -> Option<Response> {
-        match &self.handle {
-            Some(h) if !h.is_finished() => None,
-            Some(_) => Some(
-                self.handle
-                    .take()
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_else(|| Err("request thread failed".into())),
-            ),
-            None => Some(Err("cannot start request thread".into())),
-        }
+        self.poll_raw()
+            .map(|r| r.unwrap_or_else(|| Err("request thread failed".into())))
     }
+}
+
+/// POST of a JSON body to a server on this machine (`127.0.0.1`) only. Such
+/// local servers use self-signed certificates, so the certificate is not
+/// checked here; no proxy, no redirects (a redirect could carry headers away).
+#[cfg(any(windows, target_os = "macos"))]
+pub fn post_local(port: u16, https: bool, path: &str, headers: &[(&'static str, String)], body: &str) -> Response {
+    let scheme = if https { "https" } else { "http" };
+    let url = format!("{scheme}://127.0.0.1:{port}{path}");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(3)))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .proxy(None)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .disable_verification(true)
+                .build(),
+        )
+        .build()
+        .into();
+    let mut req = agent.post(&url).header("Content-Type", "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, v.as_str());
+    }
+    match req.send(body) {
+        Ok(mut resp) => {
+            let status = resp.status().as_u16();
+            let body = resp
+                .body_mut()
+                .with_config()
+                .limit(4 << 20)
+                .read_to_string()
+                .map_err(|e| e.to_string())?;
+            Ok((status, body))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn post_local(_port: u16, _https: bool, _path: &str, _headers: &[(&'static str, String)], _body: &str) -> Response {
+    Err("not supported on this platform".into())
 }
 
 #[cfg(any(windows, target_os = "macos"))]

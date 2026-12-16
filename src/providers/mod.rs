@@ -4,6 +4,7 @@
 //! To add a provider: create a module with a `Descriptor` and a `Provider` impl,
 //! add an id to `ProviderId`, and register it in `registry()`.
 
+pub mod antigravity;
 pub mod claude;
 pub mod cli;
 pub mod codex;
@@ -93,6 +94,7 @@ pub fn registry() -> Vec<Box<dyn Provider>> {
     vec![
         Box::new(claude::ClaudeProvider::new()),
         Box::new(kiro::KiroProvider::new()),
+        Box::new(antigravity::AntigravityProvider::default()),
         Box::new(codex::CodexProvider::default()),
         Box::new(gemini::GeminiProvider::default()),
     ]

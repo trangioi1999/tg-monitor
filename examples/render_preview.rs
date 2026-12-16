@@ -74,6 +74,38 @@ fn demo_snapshot(now: SystemTime) -> Snapshot {
                     notes: vec![],
                 },
             ),
+            st(
+                ProviderId::Antigravity,
+                "Antigravity",
+                1,
+                UsageState::Available {
+                    windows: vec![
+                        UsageWindow {
+                            label: "Week",
+                            period: UsagePeriod::Weekly,
+                            used: None,
+                            limit: None,
+                            percentage: 35.0,
+                            resets_at: Some(now + Duration::from_secs(4 * 86400)),
+                            reset_label: None,
+                            source: UsageSource::AntigravityLocal,
+                        },
+                        UsageWindow {
+                            label: "Claude week",
+                            period: UsagePeriod::Weekly,
+                            used: None,
+                            limit: None,
+                            percentage: 60.0,
+                            resets_at: Some(now + Duration::from_secs(4 * 86400)),
+                            reset_label: None,
+                            source: UsageSource::AntigravityLocal,
+                        },
+                    ],
+                    as_of: now,
+                    plan: None,
+                    notes: vec![],
+                },
+            ),
             st(ProviderId::Codex, "Codex", 0, UsageState::Unavailable("n/a".into())),
             st(
                 ProviderId::Gemini,
@@ -151,7 +183,7 @@ fn main() {
     let mut text = TextEngine::load(&tg_monitor::platform::system::font_specs());
     let now = SystemTime::now();
     let settings = Settings {
-        pill_providers: vec!["claude".into(), "kiro".into()],
+        pill_providers: vec!["claude".into(), "kiro".into(), "antigravity".into()],
         ..Settings::default()
     };
     let snap = demo_snapshot(now);

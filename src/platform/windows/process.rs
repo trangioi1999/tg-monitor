@@ -37,3 +37,50 @@ pub fn app_installed(name: &str) -> bool {
         })
     })
 }
+
+/// TCP ports a process listens on (IPv4), from the system's connection table.
+pub fn listening_ports(pid: u32) -> Vec<u16> {
+    use ::windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use ::windows::Win32::Networking::WinSock::AF_INET;
+    let mut size = 0u32;
+    // SAFETY: first call asks for the size; the second fills a buffer of that size,
+    // read only within the row count the table reports.
+    unsafe {
+        let _ = GetExtendedTcpTable(
+            None,
+            &mut size,
+            false,
+            AF_INET.0 as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        );
+        if size == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; size as usize + 256];
+        if GetExtendedTcpTable(
+            Some(buf.as_mut_ptr().cast()),
+            &mut size,
+            false,
+            AF_INET.0 as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        ) != 0
+        {
+            return Vec::new();
+        }
+        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        let mut ports: Vec<u16> = rows
+            .iter()
+            .filter(|r| r.dwOwningPid == pid)
+            .map(|r| u16::from_be(r.dwLocalPort as u16))
+            .filter(|p| *p != 0)
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+}

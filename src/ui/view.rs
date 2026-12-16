@@ -173,7 +173,7 @@ pub struct ViewModel {
 
 /// Providers with a usage source: once found on the machine they get a full row,
 /// even when idle, so their limits stay visible.
-const WITH_USAGE: [ProviderId; 2] = [ProviderId::Claude, ProviderId::Kiro];
+const WITH_USAGE: [ProviderId; 3] = [ProviderId::Claude, ProviderId::Kiro, ProviderId::Antigravity];
 
 pub fn format_memory(bytes: u64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);

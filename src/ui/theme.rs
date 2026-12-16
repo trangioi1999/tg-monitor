@@ -66,6 +66,7 @@ pub struct Palette {
     pub kiro: Brand,
     pub codex: Brand,
     pub gemini: Brand,
+    pub antigravity: Brand,
 }
 
 pub const DARK: Palette = Palette {
@@ -116,6 +117,11 @@ pub const DARK: Palette = Palette {
         accent: Rgba::rgb(77, 152, 255),
         tag_bg: Rgba(49, 134, 255, 46),
         tag_fg: Rgba::rgb(150, 190, 255),
+    },
+    antigravity: Brand {
+        accent: Rgba::rgb(52, 199, 120),
+        tag_bg: Rgba(0, 185, 92, 46),
+        tag_fg: Rgba::rgb(130, 225, 170),
     },
 };
 
@@ -168,6 +174,11 @@ pub const LIGHT: Palette = Palette {
         tag_bg: Rgba(49, 134, 255, 36),
         tag_fg: Rgba::rgb(29, 78, 216),
     },
+    antigravity: Brand {
+        accent: Rgba::rgb(0, 150, 80),
+        tag_bg: Rgba(0, 185, 92, 36),
+        tag_fg: Rgba::rgb(0, 120, 64),
+    },
 };
 
 impl Palette {
@@ -187,6 +198,7 @@ impl Palette {
             ProviderId::Kiro => self.kiro,
             ProviderId::Codex => self.codex,
             ProviderId::Gemini => self.gemini,
+            ProviderId::Antigravity => self.antigravity,
         }
     }
 

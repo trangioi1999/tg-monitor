@@ -81,6 +81,12 @@ pub fn agent_infos(
                 ("Not installed".into(), false, None, None)
             } else {
                 match p.id {
+                    ProviderId::Claude
+                        if matches!(&p.usage, UsageState::Available { windows, .. }
+                            if windows.iter().any(|w| w.source == crate::core::state::UsageSource::ClaudeAccount)) =>
+                    {
+                        ("Usage from your Claude account".into(), true, None, None)
+                    }
                     ProviderId::Claude if claude_connected => {
                         ("Usage connected".into(), true, Some("Disconnect"), None)
                     }
@@ -92,6 +98,13 @@ pub fn agent_infos(
                         (Some(SetupAction::SignInKiro), _) => {
                             ("Not signed in".into(), false, Some("Sign in"), kiro_cli.clone())
                         }
+                        (_, UsageState::Available { windows, .. })
+                            if windows
+                                .iter()
+                                .any(|w| w.source == crate::core::state::UsageSource::KiroAccount) =>
+                        {
+                            ("Credits from your Kiro account".into(), true, None, None)
+                        }
                         (_, UsageState::Available { .. }) => (
                             "Signed in · credits from kiro-cli".into(),
                             true,
@@ -102,6 +115,11 @@ pub fn agent_infos(
                             (why.clone(), false, Some("Sign in again"), kiro_cli.clone())
                         }
                         (_, UsageState::NotChecked) => ("Checking credits…".into(), false, None, kiro_cli.clone()),
+                    },
+                    ProviderId::Antigravity => match &p.usage {
+                        UsageState::Available { .. } => ("Quota from the Antigravity app".into(), true, None, None),
+                        UsageState::Unavailable(why) => (why.clone(), false, None, None),
+                        UsageState::NotChecked => ("Checking quota…".into(), false, None, None),
                     },
                     ProviderId::Codex | ProviderId::Gemini => ("Sessions only, no usage API".into(), false, None, None),
                 }

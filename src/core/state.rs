@@ -10,12 +10,14 @@ pub enum ProviderId {
     Kiro,
     Codex,
     Gemini,
+    Antigravity,
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 4] = [
+    pub const ALL: [ProviderId; 5] = [
         ProviderId::Claude,
         ProviderId::Kiro,
+        ProviderId::Antigravity,
         ProviderId::Codex,
         ProviderId::Gemini,
     ];
@@ -26,6 +28,7 @@ impl ProviderId {
             ProviderId::Kiro => "kiro",
             ProviderId::Codex => "codex",
             ProviderId::Gemini => "gemini",
+            ProviderId::Antigravity => "antigravity",
         }
     }
 
@@ -67,6 +70,8 @@ pub enum UsageSource {
     ClaudeAccount,
     /// Kiro account usage limits, read with Kiro's own sign-in.
     KiroAccount,
+    /// Model quota from the running Antigravity app's local language server.
+    AntigravityLocal,
 }
 
 /// One account usage window. A percentage is always backed by a real source.

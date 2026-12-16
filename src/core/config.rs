@@ -100,6 +100,7 @@ pub struct Settings {
     pub kiro: ProviderSettings,
     pub codex: ProviderSettings,
     pub gemini: ProviderSettings,
+    pub antigravity: ProviderSettings,
 }
 
 impl Default for Settings {
@@ -123,6 +124,7 @@ impl Default for Settings {
             kiro: ProviderSettings::default(),
             codex: ProviderSettings::default(),
             gemini: ProviderSettings::default(),
+            antigravity: ProviderSettings::default(),
         }
     }
 }
@@ -192,6 +194,7 @@ impl Settings {
             Kiro => &mut self.kiro,
             Codex => &mut self.codex,
             Gemini => &mut self.gemini,
+            Antigravity => &mut self.antigravity,
         }
     }
 
@@ -202,6 +205,7 @@ impl Settings {
             Kiro => &self.kiro,
             Codex => &self.codex,
             Gemini => &self.gemini,
+            Antigravity => &self.antigravity,
         }
     }
 }
