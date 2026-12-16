@@ -3,7 +3,7 @@
 
 use super::scene::{Align, Canvas, Hit, IconKind, Measure, Rect, Scene, Weight, shadow_margin};
 use super::theme::{CARD_WIDTH, EXPANDED_WIDTH, PILL_HEIGHT, Palette, RADIUS};
-use super::view::{FooterView, MeterView, RowStatus, RowView, ViewModel};
+use super::view::{FooterView, MeterView, PillPin, RowStatus, RowView, ViewModel};
 use crate::core::config::WindowMode;
 
 /// Where the pill's hover card opens: below the pill, or above it near the screen bottom.
@@ -468,13 +468,19 @@ fn expanded(vm: &ViewModel, st: &WidgetState, pal: &Palette, m: &dyn Measure) ->
     frame.finish(w + 2.0 * mg, h + 2.0 * mg)
 }
 
-/// Width of the pill for this view model.
+/// Width of one pinned provider's percentage column.
+fn pin_col_w(pin: &PillPin, m: &dyn Measure) -> f32 {
+    m.width(pin.percentage.as_deref().unwrap_or("—"), 12.0, Weight::Bold)
+        .max(34.0)
+}
+
+/// Width of the pill for this view model: each pin (icon and percentage), a
+/// rule, the active-session count, then the expand chevron.
 fn pill_width(vm: &ViewModel, m: &dyn Measure) -> f32 {
     let cv = &vm.compact;
+    let pins: f32 = cv.pins.iter().map(|p| 18.0 + 7.0 + pin_col_w(p, m) + 10.0).sum();
     let count_w = m.width(&cv.active.to_string(), 11.5, Weight::Semibold);
-    let pct = cv.percentage.as_deref().unwrap_or("—");
-    let col_w = m.width(pct, 12.0, Weight::Bold).max(34.0);
-    9.0 + 18.0 + 9.0 + 10.0 + count_w + 9.0 + 1.0 + 9.0 + col_w + 9.0 + 12.0 + 10.0
+    9.0 + pins + 1.0 + 9.0 + 10.0 + count_w + 9.0 + 12.0 + 10.0
 }
 
 fn card_height(vm: &ViewModel) -> f32 {
@@ -527,12 +533,32 @@ fn compact(vm: &ViewModel, st: &WidgetState, pal: &Palette, m: &dyn Measure) -> 
         c.stroke(pill.inset(-2.5), PILL_HEIGHT / 2.0 + 2.5, brand.accent, 2.0);
     }
     let cy = py + PILL_HEIGHT / 2.0;
-    c.icon(
-        IconKind::Provider(cv.provider),
-        Rect::new(px + 9.0, cy - 9.0, 18.0, 18.0),
-        brand.accent,
-    );
-    let mut x = px + 36.0;
+    let mut x = px + 9.0;
+    for pin in &cv.pins {
+        let accent = pal.brand(pin.provider).accent;
+        c.icon(
+            IconKind::Provider(pin.provider),
+            Rect::new(x, cy - 9.0, 18.0, 18.0),
+            accent,
+        );
+        x += 18.0 + 7.0;
+        let pct = pin.percentage.clone().unwrap_or_else(|| "—".into());
+        let col_w = pin_col_w(pin, m);
+        match pin.fraction {
+            Some(f) => {
+                c.text(x, cy + 0.5, 12.0, Weight::Bold, pal.text, pct, Align::Left);
+                c.bar(
+                    Rect::new(x, cy + 4.0, 34.0, 3.0),
+                    f,
+                    pal.level(accent, pin.bar_percentage),
+                );
+            }
+            None => c.text(x, cy + 4.3, 12.0, Weight::Bold, pal.sub, pct, Align::Left),
+        }
+        x += col_w + 10.0;
+    }
+    c.vline(x + 0.5, cy - 7.0, cy + 7.0, pal.rule);
+    x += 1.0 + 9.0;
     let (dot, fg) = if cv.active > 0 {
         (pal.green_dot, pal.green)
     } else {
@@ -550,22 +576,6 @@ fn compact(vm: &ViewModel, st: &WidgetState, pal: &Palette, m: &dyn Measure) -> 
         Align::Left,
     );
     x += 10.0 + c.width(&count, 11.5, Weight::Semibold) + 9.0;
-    c.vline(x + 0.5, cy - 7.0, cy + 7.0, pal.rule);
-    x += 10.0;
-    let pct = cv.percentage.clone().unwrap_or_else(|| "—".into());
-    let col_w = c.width(&pct, 12.0, Weight::Bold).max(34.0);
-    match cv.fraction {
-        Some(f) => {
-            c.text(x, cy + 0.5, 12.0, Weight::Bold, pal.text, pct, Align::Left);
-            c.bar(
-                Rect::new(x, cy + 4.0, 34.0, 3.0),
-                f,
-                pal.level(brand.accent, cv.bar_percentage),
-            );
-        }
-        None => c.text(x, cy + 4.3, 12.0, Weight::Bold, pal.sub, pct, Align::Left),
-    }
-    x += col_w + 9.0;
     c.icon(IconKind::ChevronDown, Rect::new(x, cy - 6.0, 12.0, 12.0), pal.sub);
     c.hit(Rect::new(x - 6.0, py, px + pw - x + 6.0, PILL_HEIGHT), Hit::Expand);
 

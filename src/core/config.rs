@@ -91,6 +91,9 @@ pub struct Settings {
     pub usage_refresh_secs: u64,
     /// Provider whose icon and headline percentage the compact pill shows.
     pub primary_provider: String,
+    /// Providers pinned in the compact pill, in order, each with its percentage.
+    /// The first one is `primary_provider`. Empty in older settings files.
+    pub pill_providers: Vec<String>,
     /// Keep usage history in SQLite (when built with the `history` feature).
     pub record_history: bool,
     pub claude: ProviderSettings,
@@ -114,6 +117,7 @@ impl Default for Settings {
             process_scan_secs: 3,
             usage_refresh_secs: 300,
             primary_provider: "claude".into(),
+            pill_providers: Vec::new(),
             record_history: true,
             claude: ProviderSettings::default(),
             kiro: ProviderSettings::default(),
@@ -136,7 +140,49 @@ impl Settings {
         if crate::core::state::ProviderId::from_key(&self.primary_provider).is_none() {
             self.primary_provider = "claude".into();
         }
+        let mut pins: Vec<String> = Vec::new();
+        for k in std::mem::take(&mut self.pill_providers) {
+            if crate::core::state::ProviderId::from_key(&k).is_some() && !pins.contains(&k) {
+                pins.push(k);
+            }
+        }
+        // Empty (an older settings file): `pill_ids` falls back to `primary_provider`.
+        if let Some(first) = pins.first() {
+            self.primary_provider = first.clone();
+        }
+        self.pill_providers = pins;
         self
+    }
+
+    /// Pins or unpins a provider in the pill. The last pin cannot be removed.
+    pub fn toggle_pill(&mut self, id: crate::core::state::ProviderId) {
+        if self.pill_providers.is_empty() {
+            self.pill_providers.push(self.primary_provider.clone());
+        }
+        let key = id.key().to_owned();
+        if let Some(i) = self.pill_providers.iter().position(|k| *k == key) {
+            if self.pill_providers.len() > 1 {
+                self.pill_providers.remove(i);
+            }
+        } else {
+            self.pill_providers.push(key);
+        }
+        self.primary_provider = self.pill_providers[0].clone();
+    }
+
+    pub fn pill_ids(&self) -> Vec<crate::core::state::ProviderId> {
+        let ids: Vec<_> = self
+            .pill_providers
+            .iter()
+            .filter_map(|k| crate::core::state::ProviderId::from_key(k))
+            .collect();
+        if ids.is_empty() {
+            crate::core::state::ProviderId::from_key(&self.primary_provider)
+                .into_iter()
+                .collect()
+        } else {
+            ids
+        }
     }
 
     pub fn provider_mut(&mut self, id: crate::core::state::ProviderId) -> &mut ProviderSettings {

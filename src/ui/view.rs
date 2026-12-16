@@ -135,9 +135,20 @@ pub struct CardRow {
     pub value: String,
 }
 
+/// One provider pinned in the pill: its icon and headline percentage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PillPin {
+    pub provider: ProviderId,
+    pub percentage: Option<String>,
+    pub fraction: Option<f32>,
+    pub bar_percentage: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactView {
     pub provider: ProviderId,
+    /// Every pinned provider shown, in the user's order (at least one).
+    pub pins: Vec<PillPin>,
     pub active: u32,
     pub percentage: Option<String>,
     pub fraction: Option<f32>,
@@ -451,12 +462,30 @@ impl ViewModel {
         });
         let active_total: u32 = shown.iter().map(|p| p.activity.active_sessions).sum();
 
-        // The pill shows the preferred provider when it is shown, else the first row.
-        let preferred = ProviderId::from_key(&settings.primary_provider).unwrap_or(ProviderId::Claude);
-        let primary_row = rows.iter().find(|r| r.id == preferred).or_else(|| rows.first());
+        // The pill shows the pinned providers that have a row, else the first row.
+        let pinned = settings.pill_ids();
+        let preferred = pinned.first().copied().unwrap_or(ProviderId::Claude);
+        let mut pin_rows: Vec<&RowView> = pinned
+            .iter()
+            .filter_map(|id| rows.iter().find(|r| r.id == *id))
+            .collect();
+        if pin_rows.is_empty() {
+            pin_rows.extend(rows.first());
+        }
+        let pins: Vec<PillPin> = pin_rows
+            .iter()
+            .map(|r| PillPin {
+                provider: r.id,
+                percentage: r.ring.as_ref().map(|g| g.label.clone()),
+                fraction: r.ring.as_ref().map(|g| g.fraction),
+                bar_percentage: r.ring.as_ref().map(|g| g.percentage).unwrap_or(0.0),
+            })
+            .collect();
+        let primary_row = pin_rows.first().copied();
         let compact = match primary_row {
             Some(r) => CompactView {
                 provider: r.id,
+                pins: pins.clone(),
                 active: active_total,
                 percentage: r.ring.as_ref().map(|g| g.label.clone()),
                 fraction: r.ring.as_ref().map(|g| g.fraction),
@@ -481,6 +510,12 @@ impl ViewModel {
             },
             None => CompactView {
                 provider: preferred,
+                pins: vec![PillPin {
+                    provider: preferred,
+                    percentage: None,
+                    fraction: None,
+                    bar_percentage: 0.0,
+                }],
                 active: active_total,
                 percentage: None,
                 fraction: None,

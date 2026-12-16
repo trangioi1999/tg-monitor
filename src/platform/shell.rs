@@ -847,7 +847,7 @@ impl Shell {
     fn apply_choice(&mut self, choice: Choice) {
         match choice {
             Choice::Pill(id) => {
-                self.settings.primary_provider = id.key().to_owned();
+                self.settings.toggle_pill(id);
                 self.settings_changed(false);
             }
             Choice::Scan(secs) => {
@@ -949,13 +949,13 @@ impl Shell {
                 self.settings_changed(false);
             }
             Hit::PillProvider => {
-                let current = ProviderId::from_key(&self.settings.primary_provider);
+                let pinned = self.settings.pill_ids();
                 let items = self
                     .snapshot
                     .providers
                     .iter()
                     .filter(|p| p.installed && !self.settings.provider(p.id).disabled)
-                    .map(|p| (p.display_name.to_owned(), Some(p.id) == current, Choice::Pill(p.id)))
+                    .map(|p| (p.display_name.to_owned(), pinned.contains(&p.id), Choice::Pill(p.id)))
                     .collect();
                 self.show_choices(items);
             }

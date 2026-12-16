@@ -129,11 +129,20 @@ pub fn agent_infos(
 
 impl SettingsView {
     pub fn new(tab: SettingsTab, settings: &Settings, snapshot: &Snapshot, agents: Vec<AgentInfo>) -> SettingsView {
-        let pill = ProviderId::from_key(&settings.primary_provider).unwrap_or(ProviderId::Claude);
-        let pill_name = snapshot
-            .provider(pill)
-            .map(|p| p.display_name.to_owned())
-            .unwrap_or_else(|| "Claude".into());
+        let pins = settings.pill_ids();
+        let pill = pins.first().copied().unwrap_or(ProviderId::Claude);
+        let name = |id: ProviderId| {
+            snapshot
+                .provider(id)
+                .map(|p| p.display_name.to_owned())
+                .unwrap_or_else(|| id.key().to_owned())
+        };
+        // "Claude", "Claude + Kiro", "Claude +2".
+        let pill_name = match pins.len() {
+            0 | 1 => name(pill),
+            2 => format!("{} + {}", name(pins[0]), name(pins[1])),
+            n => format!("{} +{}", name(pill), n - 1),
+        };
         SettingsView {
             tab,
             theme: settings.theme,
@@ -388,7 +397,7 @@ fn general(c: &mut Canvas, v: &SettingsView, x: f32, w: f32, y: f32) -> f32 {
         RowSpec {
             title: "Pill shows",
             new: false,
-            hint: Some("Which agent's % appears when collapsed."),
+            hint: Some("Agents whose % appears when collapsed. Pick several."),
             control: Control::Select(v.pill_name.clone(), Some(IconKind::Provider(v.pill)), Hit::PillProvider),
         },
     ];

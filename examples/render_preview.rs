@@ -150,7 +150,10 @@ fn main() {
     std::fs::create_dir_all(&out).unwrap();
     let mut text = TextEngine::load(&tg_monitor::platform::system::font_specs());
     let now = SystemTime::now();
-    let settings = Settings::default();
+    let settings = Settings {
+        pill_providers: vec!["claude".into(), "kiro".into()],
+        ..Settings::default()
+    };
     let snap = demo_snapshot(now);
     let vm = ViewModel::build(&snap, &settings, now, 0);
     let mut renderer = Renderer::new();
