@@ -1,5 +1,6 @@
 //! Claude Code provider: CLI session detection plus account usage from the statusLine bridge.
 
+pub mod account;
 pub mod connect;
 pub mod statusline;
 pub mod usage;
@@ -45,7 +46,20 @@ pub struct ClaudeProvider {
     settings_file: Option<std::path::PathBuf>,
     settings_mtime: Option<SystemTime>,
     connected: bool,
+    /// Account usage (see `account`): the request in flight, when the next one is
+    /// due, and its latest result.
+    account_job: Option<crate::providers::http::HttpJob>,
+    account_due: std::time::Instant,
+    account: Option<UsageState>,
+    account_enabled: bool,
+    /// What was last reported, so only changes are sent.
+    reported: Option<UsageState>,
 }
+
+/// Fewest seconds between two account usage requests, whatever the settings say.
+const ACCOUNT_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// After "too many requests", wait this long.
+const ACCOUNT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl ClaudeProvider {
     pub fn new() -> ClaudeProvider {
@@ -58,6 +72,58 @@ impl ClaudeProvider {
             settings_file: connect::settings_path(),
             settings_mtime: None,
             connected: false,
+            account_job: None,
+            account_due: std::time::Instant::now(),
+            account: None,
+            account_enabled: true,
+            reported: None,
+        }
+    }
+
+    /// Polls the account usage request. Returns true when its result changed.
+    fn poll_account(&mut self, ctx: &UsageContext<'_>) -> bool {
+        if !self.account_enabled {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if let Some(job) = self.account_job.as_mut() {
+            let Some(resp) = job.poll() else { return false };
+            self.account_job = None;
+            let limited = matches!(resp, Ok((429, _)));
+            let state = account::finish(resp, ctx.now);
+            if limited {
+                self.account_due = now + ACCOUNT_BACKOFF;
+            }
+            let changed = self.account.as_ref() != Some(&state);
+            self.account = Some(state);
+            return changed;
+        }
+        if now < self.account_due {
+            return false;
+        }
+        self.account_due = now + ctx.refresh_interval.max(ACCOUNT_MIN_INTERVAL);
+        match account::start(ctx.now) {
+            Ok(job) => {
+                self.account_job = Some(job);
+                false
+            }
+            Err(state) => {
+                let changed = self.account.as_ref() != Some(&state);
+                self.account = Some(state);
+                changed
+            }
+        }
+    }
+
+    /// Account usage when there is some; otherwise the status line bridge's.
+    fn combined(&self) -> Option<UsageState> {
+        let bridge = self.last.clone();
+        match (&self.account, &bridge) {
+            (Some(a @ UsageState::Available { .. }), _) => Some(a.clone()),
+            (_, Some(b @ UsageState::Available { .. })) => Some(b.clone()),
+            // Signed in but the request failed: that is the more useful reason.
+            (Some(UsageState::Unavailable(r)), _) if r != account::NO_SIGN_IN => self.account.clone(),
+            _ => bridge.or_else(|| self.account.clone()),
         }
     }
 }
@@ -73,8 +139,41 @@ impl Provider for ClaudeProvider {
         &DESCRIPTOR
     }
 
-    /// Reading the bridge file costs one `stat` per tick. It is parsed only when it changes.
     fn poll_usage(&mut self, ctx: &UsageContext<'_>) -> Option<UsageState> {
+        let account_changed = self.poll_account(ctx);
+        let bridge_changed = self.poll_bridge(ctx).is_some();
+        if !account_changed && !bridge_changed && self.reported.is_some() {
+            return None;
+        }
+        let state = self.combined()?;
+        if self.reported.as_ref() == Some(&state) {
+            return None;
+        }
+        self.reported = Some(state.clone());
+        Some(state)
+    }
+
+    fn request_refresh(&mut self) {
+        self.force = true;
+        if self.account_job.is_none() {
+            self.account_due = std::time::Instant::now();
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.account_job.is_some()
+    }
+
+    fn setup(&self) -> Option<SetupAction> {
+        let has_data = matches!(self.reported, Some(UsageState::Available { .. }));
+        (!self.connected && !has_data && self.settings_file.is_some()).then_some(SetupAction::ConnectClaude)
+    }
+}
+
+impl ClaudeProvider {
+    /// The status line bridge (Claude Code's documented `rate_limits`).
+    /// Reading its file costs one `stat` per tick; it is parsed only when it changes.
+    fn poll_bridge(&mut self, ctx: &UsageContext<'_>) -> Option<UsageState> {
         let path = super::claude_usage_file(ctx.data_dir);
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         let beat_path = ctx.data_dir.join(statusline::SEEN_FILE);
@@ -121,15 +220,6 @@ impl Provider for ClaudeProvider {
         self.last = Some(state.clone());
         Some(state)
     }
-
-    fn request_refresh(&mut self) {
-        self.force = true;
-    }
-
-    fn setup(&self) -> Option<SetupAction> {
-        let has_data = matches!(self.last, Some(UsageState::Available { .. }));
-        (!self.connected && !has_data && self.settings_file.is_some()).then_some(SetupAction::ConnectClaude)
-    }
 }
 
 #[cfg(test)]
@@ -142,6 +232,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tg-monitor-claude-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut p = ClaudeProvider::new();
+        p.account_enabled = false;
         p.settings_file = Some(dir.join("settings.json"));
         let ctx = UsageContext {
             now: SystemTime::now(),

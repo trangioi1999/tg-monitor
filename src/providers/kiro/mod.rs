@@ -4,6 +4,7 @@
 //! only run the CLI's own `/usage` command. Kiro does not document it for
 //! non-interactive use, so failures are reported as Unavailable.
 
+pub mod account;
 pub mod usage;
 
 use std::time::{Duration, Instant, SystemTime};
@@ -45,6 +46,10 @@ const IDLE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 pub struct KiroProvider {
     job: Option<CliJob>,
+    /// Account usage request in flight (see `account`). Used instead of the CLI
+    /// whenever Kiro has a sign-in on this machine.
+    account_job: Option<crate::providers::http::HttpJob>,
+    account_enabled: bool,
     next_due: Instant,
     force: bool,
     last: Option<UsageState>,
@@ -55,6 +60,8 @@ impl KiroProvider {
     pub fn new() -> KiroProvider {
         KiroProvider {
             job: None,
+            account_job: None,
+            account_enabled: true,
             next_due: Instant::now(),
             force: true,
             last: None,
@@ -118,6 +125,12 @@ impl Provider for KiroProvider {
     }
 
     fn poll_usage(&mut self, ctx: &UsageContext<'_>) -> Option<UsageState> {
+        if let Some(job) = self.account_job.as_mut() {
+            let resp = job.poll()?;
+            self.account_job = None;
+            self.setup = None;
+            return self.report(account::finish(resp, ctx.now));
+        }
         if let Some(job) = self.job.as_mut() {
             let result = job.poll()?;
             self.job = None;
@@ -140,6 +153,21 @@ impl Provider for KiroProvider {
             ctx.refresh_interval.max(IDLE_INTERVAL)
         };
         self.next_due = now + interval;
+
+        // Account usage covers the IDE, extensions and the CLI alike, and needs
+        // no CLI run: use it whenever Kiro is signed in on this machine.
+        if self.account_enabled && account::has_sign_in() {
+            match account::start(ctx.now) {
+                Ok(job) => {
+                    self.account_job = Some(job);
+                    return None;
+                }
+                Err(state) => {
+                    self.setup = None;
+                    return self.report(state);
+                }
+            }
+        }
 
         let Some(cli) = locate("kiro-cli", ctx.cli_path) else {
             self.setup = Some(SetupAction::InstallKiroCli);
@@ -165,7 +193,7 @@ impl Provider for KiroProvider {
     }
 
     fn is_busy(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.account_job.is_some()
     }
 
     fn setup(&self) -> Option<SetupAction> {
@@ -189,6 +217,7 @@ mod tests {
             running: false,
         };
         let mut p = KiroProvider::new();
+        p.account_enabled = false;
         assert_eq!(p.poll_usage(&ctx), Some(UsageState::Unavailable(CLI_MISSING.into())));
         assert_eq!(p.setup(), Some(SetupAction::InstallKiroCli));
         p.request_refresh();
@@ -232,6 +261,7 @@ mod tests {
             running: true,
         };
         let mut p = KiroProvider::new();
+        p.account_enabled = false;
         assert_eq!(p.poll_usage(&ctx), None, "query started");
         let deadline = Instant::now() + Duration::from_secs(5);
         let state = loop {

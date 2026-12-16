@@ -1,0 +1,203 @@
+//! Claude account usage, as Claude Code's own `/usage` shows it.
+//!
+//! The user asked for usage per account rather than per CLI session, so this
+//! reuses the sign-in Claude Code already has on this machine:
+//! - the access token is read from Claude Code's credential store
+//!   (`~/.claude/.credentials.json`, or the macOS Keychain item
+//!   `Claude Code-credentials`) each time, and is never stored, logged, refreshed
+//!   or written back: the sign-in stays Claude Code's;
+//! - it is sent only to `api.anthropic.com`, the endpoint Claude Code itself calls;
+//! - an expired token is reported, not renewed. Claude Code renews it on its next use.
+//!
+//! The endpoint is not a documented public API. Anything it returns that is not
+//! a recognisable percentage is reported as Unavailable, never guessed.
+
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+use serde_json::Value;
+
+use crate::core::state::{UsagePeriod, UsageSource, UsageState, UsageWindow};
+use crate::providers::http::{self, HttpJob};
+
+pub const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const OAUTH_BETA: &str = "oauth-2025-04-20";
+
+/// Why there is no account usage, worded for the widget.
+pub const NO_SIGN_IN: &str = "Not signed in to Claude Code with a claude.ai account.";
+pub const EXPIRED: &str = "Claude sign-in expired. Open Claude Code once to renew it.";
+
+/// What the credential store holds, as far as this module needs it.
+pub struct Token {
+    access: String,
+    expires_at: Option<SystemTime>,
+}
+
+fn credentials_file() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join(".credentials.json"));
+    }
+    crate::platform::home_dir().map(|h| h.join(".claude").join(".credentials.json"))
+}
+
+/// Parses Claude Code's credential JSON (`{"claudeAiOauth": {...}}`).
+pub fn token_from_json(text: &str) -> Option<Token> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let o = v.get("claudeAiOauth")?;
+    let access = o.get("accessToken")?.as_str()?.to_owned();
+    if access.is_empty() {
+        return None;
+    }
+    let expires_at = o.get("expiresAt").and_then(http::parse_time);
+    Some(Token { access, expires_at })
+}
+
+/// macOS keeps Claude Code's credentials in the login Keychain. `security`
+/// prints the item on stdout (a pipe of ours), so the token never appears in
+/// a command line. macOS may ask the user once to allow it.
+#[cfg(target_os = "macos")]
+fn keychain_token() -> Option<Token> {
+    let out = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    token_from_json(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_token() -> Option<Token> {
+    None
+}
+
+pub fn read_token() -> Option<Token> {
+    credentials_file()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| token_from_json(&t))
+        .or_else(keychain_token)
+}
+
+/// Starts a request, or says why none can be made.
+pub fn start(now: SystemTime) -> Result<HttpJob, UsageState> {
+    let Some(token) = read_token() else {
+        return Err(UsageState::Unavailable(NO_SIGN_IN.into()));
+    };
+    if token.expires_at.is_some_and(|t| t <= now) {
+        return Err(UsageState::Unavailable(EXPIRED.into()));
+    }
+    let headers = vec![
+        ("Authorization", format!("Bearer {}", token.access)),
+        ("anthropic-beta", OAUTH_BETA.to_owned()),
+        ("Accept", "application/json".to_owned()),
+        ("User-Agent", format!("tg-monitor/{}", env!("CARGO_PKG_VERSION"))),
+    ];
+    Ok(HttpJob::get(USAGE_URL.to_owned(), headers))
+}
+
+/// Turns the endpoint's answer into usage.
+pub fn finish(resp: http::Response, now: SystemTime) -> UsageState {
+    match resp {
+        Ok((200, body)) => parse(&body, now),
+        Ok((401, _)) => UsageState::Unavailable(EXPIRED.into()),
+        Ok((403, _)) => UsageState::Unavailable("This Claude sign-in has no plan usage to show.".into()),
+        Ok((429, _)) => UsageState::Unavailable("Claude usage: too many requests, retrying later.".into()),
+        Ok((code, _)) => UsageState::Unavailable(format!("Claude usage request failed (HTTP {code}).")),
+        Err(e) => UsageState::Unavailable(format!("Cannot reach api.anthropic.com: {}", short(&e))),
+    }
+}
+
+fn short(s: &str) -> String {
+    s.chars().take(80).collect()
+}
+
+/// A window's used percentage (0–100). The endpoint calls it `utilization`.
+fn percent_of(w: &Value) -> Option<f64> {
+    ["utilization", "used_percentage", "utilization_precise"]
+        .iter()
+        .find_map(|k| w.get(*k)?.as_f64())
+        .filter(|p| p.is_finite() && *p >= 0.0)
+}
+
+const WINDOWS: &[(&str, &str, UsagePeriod)] = &[
+    ("five_hour", "5 hours", UsagePeriod::FiveHours),
+    ("seven_day", "Week", UsagePeriod::Weekly),
+    ("seven_day_opus", "Opus week", UsagePeriod::Weekly),
+    ("seven_day_sonnet", "Sonnet week", UsagePeriod::Weekly),
+];
+
+pub fn parse(body: &str, now: SystemTime) -> UsageState {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return UsageState::Unavailable("Claude usage answer is not JSON.".into());
+    };
+    let mut windows = Vec::new();
+    for (key, label, period) in WINDOWS {
+        let Some(w) = v.get(*key).filter(|w| w.is_object()) else {
+            continue;
+        };
+        let Some(pct) = percent_of(w) else { continue };
+        windows.push(UsageWindow {
+            label,
+            period: *period,
+            used: None,
+            limit: None,
+            percentage: pct,
+            resets_at: w.get("resets_at").and_then(http::parse_time),
+            reset_label: None,
+            source: UsageSource::ClaudeAccount,
+        });
+    }
+    windows.retain(|w| !w.is_expired(now));
+    if windows.is_empty() {
+        tracing::warn!("Claude usage answer has no known window; keys: {}", http::keys_of(body));
+        return UsageState::Unavailable("Claude usage answer has no limits I recognise.".into());
+    }
+    UsageState::Available {
+        windows,
+        as_of: now,
+        plan: None,
+        notes: vec!["From your Claude account".into()],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_token_shape() {
+        let t =
+            token_from_json(r#"{"claudeAiOauth":{"accessToken":"x","expiresAt":4102444800000,"scopes":[]}}"#).unwrap();
+        assert_eq!(t.access, "x");
+        assert!(t.expires_at.is_some());
+        assert!(token_from_json(r#"{"other":{}}"#).is_none());
+    }
+
+    #[test]
+    fn parses_windows_and_skips_empty_ones() {
+        let body = r#"{"five_hour":{"utilization":20.0,"resets_at":"2099-01-01T00:00:00+00:00"},
+            "seven_day":{"utilization":25,"resets_at":"2099-01-05T00:00:00Z"},
+            "seven_day_opus":null,"extra_usage":{"is_enabled":false}}"#;
+        let UsageState::Available { windows, .. } = parse(body, SystemTime::now()) else {
+            panic!("expected usage")
+        };
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].percentage, 20.0);
+        assert_eq!(windows[1].label, "Week");
+        assert!(windows[1].resets_at.is_some());
+    }
+
+    #[test]
+    fn unknown_answer_is_unavailable_not_a_guess() {
+        assert!(matches!(
+            parse(r#"{"x":1}"#, SystemTime::now()),
+            UsageState::Unavailable(_)
+        ));
+        assert!(
+            matches!(finish(Ok((401, String::new())), SystemTime::now()), UsageState::Unavailable(m) if m == EXPIRED)
+        );
+    }
+}

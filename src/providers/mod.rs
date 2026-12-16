@@ -8,6 +8,7 @@ pub mod claude;
 pub mod cli;
 pub mod codex;
 pub mod gemini;
+pub mod http;
 pub mod kiro;
 
 use std::path::PathBuf;

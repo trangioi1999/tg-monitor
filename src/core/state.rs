@@ -63,6 +63,10 @@ pub enum UsageSource {
     ClaudeStatusLine,
     /// Output of the `kiro-cli` `/usage` command.
     KiroCli,
+    /// Claude account usage, read with Claude Code's own sign-in.
+    ClaudeAccount,
+    /// Kiro account usage limits, read with Kiro's own sign-in.
+    KiroAccount,
 }
 
 /// One account usage window. A percentage is always backed by a real source.
