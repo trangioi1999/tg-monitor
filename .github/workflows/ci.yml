@@ -1,0 +1,127 @@
+name: ci
+
+# Checks, release artifacts and a resource benchmark of the real widget, on
+# Windows x64, macOS arm64 and macOS x64 machines.
+on:
+  push:
+    branches: ["claude/**", "main"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x64
+          - os: macos-latest
+            label: macos-arm64
+          - os: macos-15-intel
+            label: macos-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      # Static CRT: the .exe runs without the VC++ redistributable.
+      RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-C target-feature=+crt-static' || '' }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustc --version
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release --bin ai-monitor
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp target/release/ai-monitor.exe dist/ai-monitor-${{ matrix.label }}.exe
+            echo "BIN=dist/ai-monitor-${{ matrix.label }}.exe" >> "$GITHUB_ENV"
+          else
+            packaging/macos/bundle.sh target/release/ai-monitor dist/ai-monitor-${{ matrix.label }}.app
+            (cd dist && ditto -c -k --keepParent ai-monitor-${{ matrix.label }}.app ai-monitor-${{ matrix.label }}.app.zip)
+            echo "BIN=dist/ai-monitor-${{ matrix.label }}.app/Contents/MacOS/ai-monitor" >> "$GITHUB_ENV"
+          fi
+          ls -l dist
+          echo "::notice title=size-${{ matrix.label }}::$(wc -c < target/release/ai-monitor$([ "$RUNNER_OS" = Windows ] && echo .exe)) bytes"
+
+      # Smoke test of the Claude statusLine bridge, using a CI-only test payload
+      # shaped like Claude Code's documented statusLine JSON. Nothing here ships.
+      - name: Statusline bridge
+        run: |
+          export AI_MONITOR_DATA_DIR="$RUNNER_TEMP/bench-data"
+          mkdir -p "$AI_MONITOR_DATA_DIR"
+          now=$(date +%s)
+          printf '{"version":"ci","model":{"display_name":"CI"},"rate_limits":{"five_hour":{"used_percentage":12.5,"resets_at":%d},"seven_day":{"used_percentage":3,"resets_at":%d}}}' \
+            $((now + 3600)) $((now + 86400)) | "$BIN" statusline > statusline-out.txt
+          echo "::notice title=statusline-${{ matrix.label }}::$(tr -d '\n' < statusline-out.txt) | $(tr -d '\n' < "$AI_MONITOR_DATA_DIR/claude-usage.json")"
+
+      - name: Benchmark (expanded)
+        timeout-minutes: 3
+        run: |
+          export AI_MONITOR_DATA_DIR="$RUNNER_TEMP/bench-data"
+          "$BIN" --bench 25
+          mv bench.json bench-expanded.json
+
+      - name: Benchmark (compact)
+        timeout-minutes: 3
+        run: |
+          export AI_MONITOR_DATA_DIR="$RUNNER_TEMP/bench-data"
+          echo '{"mode":"compact"}' > "$AI_MONITOR_DATA_DIR/settings.json"
+          "$BIN" --bench 25
+          mv bench.json bench-compact.json
+
+      # Results as annotations, readable through the REST API
+      # (check-runs/{id}/annotations) without downloading artifacts.
+      - name: Publish results
+        if: always()
+        run: |
+          for f in bench-*.json; do
+            [ -f "$f" ] || continue
+            echo "::notice title=${{ matrix.label }}-$f::$(tr -d '\n' < "$f")"
+          done
+          log="$RUNNER_TEMP/bench-data/ai-monitor.log"
+          if [ -f "$log" ]; then
+            echo "::notice title=log-${{ matrix.label }}::$(tail -n 15 "$log" | tr '\n' '|' | cut -c1-3500)"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai-monitor-${{ matrix.label }}
+          path: |
+            dist/*.exe
+            dist/*.zip
+            bench-*.json
+
+  linux-check:
+    # Shared code must stay OS-independent: it has to build and pass tests on Linux,
+    # where only the statusline bridge runs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test

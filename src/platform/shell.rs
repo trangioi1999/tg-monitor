@@ -20,7 +20,7 @@ use super::{system, window};
 use crate::app::{Action, Controller};
 use crate::core::config::{SavedPosition, Settings, WindowMode};
 use crate::core::scheduler::{SnapshotSink, Worker, WorkerCommand, initial_statuses};
-use crate::core::state::{SharedSnapshot, Snapshot};
+use crate::core::state::{SharedSnapshot, Snapshot, UsageState};
 use crate::storage::settings::SettingsStore;
 use crate::ui::renderer::{Renderer, pixel_size};
 use crate::ui::scene::{self, Scene};
@@ -466,7 +466,28 @@ impl Shell {
             .iter()
             .map(|p| (p.id.key().to_owned(), p.activity.active_sessions.into()))
             .collect();
+        // What each provider's usage source returned: a percentage when real data
+        // exists, otherwise the reason it is unavailable.
+        let usage: serde_json::Map<String, serde_json::Value> = self
+            .snapshot
+            .providers
+            .iter()
+            .map(|p| {
+                let v = match &p.usage {
+                    UsageState::NotChecked => serde_json::json!("not checked"),
+                    UsageState::Unavailable(why) => serde_json::json!({ "unavailable": why }),
+                    UsageState::Available { windows, .. } => serde_json::Value::Array(
+                        windows
+                            .iter()
+                            .map(|w| serde_json::json!({ "label": w.label, "percentage": w.percentage }))
+                            .collect(),
+                    ),
+                };
+                (p.id.key().to_owned(), v)
+            })
+            .collect();
         let report = serde_json::json!({
+            "mode": format!("{:?}", self.settings.mode),
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "duration_secs": now.duration_since(b.started).as_secs(),
@@ -483,6 +504,7 @@ impl Shell {
             "scale_factor": self.window.as_ref().map(|w| w.scale_factor()),
             "font_loaded": self.text.has_font(),
             "sessions": sessions,
+            "usage": usage,
         });
         println!("BENCH_RESULT {report}");
         let _ = std::fs::write("bench.json", serde_json::to_string_pretty(&report).unwrap_or_default());

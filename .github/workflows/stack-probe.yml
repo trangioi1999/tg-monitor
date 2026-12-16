@@ -2,9 +2,8 @@ name: stack-probe
 
 # Checks the windowing/rendering stack on real Windows and macOS machines:
 # translucency, rounded corners, compositing, RSS and idle CPU.
+# Ran once to choose the stack (results in docs/ARCHITECTURE.md); now manual only.
 on:
-  push:
-    branches: ["claude/**", "main"]
   workflow_dispatch:
 
 jobs:
