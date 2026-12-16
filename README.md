@@ -20,8 +20,9 @@ Codex CLI and Gemini CLI.
 | **Settings: Agents** | |
 | ![Settings, Agents tab](docs/screenshots/settings-agents.png) | |
 
-The screenshots are drawn by the app's own renderer (`cargo run --example render_preview`)
-from demo data. The numbers in them are not real usage.
+The screenshots were drawn on Windows (Segoe UI through DirectWrite) by the app's own
+renderer (`cargo run --example render_preview`), from demo data. The numbers in them are not
+real usage.
 
 ## What it shows
 
