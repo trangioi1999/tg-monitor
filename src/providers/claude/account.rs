@@ -6,7 +6,10 @@
 //!   (`~/.claude/.credentials.json`, or the macOS Keychain item
 //!   `Claude Code-credentials`) each time, and is never stored, logged, refreshed
 //!   or written back: the sign-in stays Claude Code's;
-//! - it is sent only to `api.anthropic.com`, the endpoint Claude Code itself calls;
+//! - it is sent only where Claude Code itself sends it: `api.anthropic.com`, or
+//!   the gateway Claude Code is set to use (`ANTHROPIC_BASE_URL`, with its
+//!   `ANTHROPIC_CUSTOM_HEADERS`, from Claude Code's `settings.json` `env` or this
+//!   process's environment; https only);
 //! - an expired token is reported, not renewed. Claude Code renews it on its next use.
 //!
 //! The endpoint is not a documented public API. Anything it returns that is not
@@ -25,7 +28,7 @@ const OAUTH_BETA: &str = "oauth-2025-04-20";
 
 /// Why there is no account usage, worded for the widget.
 pub const NO_SIGN_IN: &str = "Not signed in to Claude Code with a claude.ai account.";
-pub const BLOCKED: &str = "Your network blocks api.anthropic.com (a firewall answered instead).";
+pub const BLOCKED: &str = "Your network blocks the usage request (a firewall answered instead).";
 pub const EXPIRED: &str = "Claude sign-in expired. Open Claude Code once to renew it.";
 
 /// What the credential store holds, as far as this module needs it.
@@ -104,13 +107,73 @@ pub fn start(now: SystemTime, claude_version: Option<&str>) -> Result<HttpJob, U
     if token.expires_at.is_some_and(|t| t <= now) {
         return Err(UsageState::Unavailable(EXPIRED.into()));
     }
-    let headers = vec![
-        ("Authorization", format!("Bearer {}", token.access)),
-        ("anthropic-beta", OAUTH_BETA.to_owned()),
-        ("Accept", "application/json".to_owned()),
-        ("User-Agent", user_agent(claude_version)),
+    let route = route();
+    let mut headers: Vec<(String, String)> = vec![
+        ("Authorization".into(), format!("Bearer {}", token.access)),
+        ("anthropic-beta".into(), OAUTH_BETA.to_owned()),
+        ("Accept".into(), "application/json".to_owned()),
+        ("User-Agent".into(), user_agent(claude_version)),
     ];
-    Ok(HttpJob::get(USAGE_URL.to_owned(), headers))
+    headers.extend(route.headers);
+    Ok(HttpJob::get(route.url, headers))
+}
+
+/// Where Claude Code sends its requests: the usage URL and any extra headers.
+pub struct Route {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub gateway: bool,
+}
+
+/// A value of Claude Code's `env` settings, or of this process's environment.
+fn claude_env(settings: Option<&Value>, key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .or_else(|| settings?.get("env")?.get(key)?.as_str().map(str::to_owned))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// `Name: value` lines, as Claude Code reads `ANTHROPIC_CUSTOM_HEADERS`.
+pub fn custom_headers(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            let k = k.trim();
+            let ok = !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            ok.then(|| (k.to_owned(), v.trim().to_owned()))
+        })
+        .collect()
+}
+
+pub fn route_from(settings: Option<&Value>) -> Route {
+    let direct = Route {
+        url: USAGE_URL.to_owned(),
+        headers: Vec::new(),
+        gateway: false,
+    };
+    let Some(base) = claude_env(settings, "ANTHROPIC_BASE_URL") else {
+        return direct;
+    };
+    // Only an https gateway gets the sign-in token.
+    if !base.starts_with("https://") {
+        tracing::warn!("ANTHROPIC_BASE_URL is not https; usage is asked from api.anthropic.com");
+        return direct;
+    }
+    Route {
+        url: format!("{}/api/oauth/usage", base.trim_end_matches('/')),
+        headers: claude_env(settings, "ANTHROPIC_CUSTOM_HEADERS")
+            .map(|h| custom_headers(&h))
+            .unwrap_or_default(),
+        gateway: true,
+    }
+}
+
+pub fn route() -> Route {
+    let settings = super::connect::settings_path()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    route_from(settings.as_ref())
 }
 
 /// Turns the endpoint's answer into usage.
@@ -140,7 +203,7 @@ pub fn finish(resp: http::Response, now: SystemTime) -> UsageState {
         }
         Err(e) => {
             tracing::warn!("Claude usage request failed: {e}");
-            UsageState::Unavailable(format!("Cannot reach api.anthropic.com: {}", short(&e)))
+            UsageState::Unavailable(format!("Cannot reach the Claude usage server: {}", short(&e)))
         }
     }
 }
@@ -275,5 +338,28 @@ mod tests {
             finish(Ok((503, page.into())), SystemTime::now()),
             UsageState::Unavailable(BLOCKED.into())
         );
+    }
+
+    #[test]
+    fn follows_claude_codes_gateway_settings() {
+        if std::env::var_os("ANTHROPIC_BASE_URL").is_some() {
+            return;
+        }
+        let s = serde_json::json!({"env":{
+            "ANTHROPIC_BASE_URL":"https://gw.example.dev/",
+            "ANTHROPIC_CUSTOM_HEADERS":"X-Proxy-Token: abc\nBad Header: x\nX-Two:2"}});
+        let r = route_from(Some(&s));
+        assert!(r.gateway);
+        assert_eq!(r.url, "https://gw.example.dev/api/oauth/usage");
+        assert_eq!(
+            r.headers,
+            vec![
+                ("X-Proxy-Token".to_owned(), "abc".to_owned()),
+                ("X-Two".to_owned(), "2".to_owned())
+            ]
+        );
+        let plain = serde_json::json!({"env":{"ANTHROPIC_BASE_URL":"http://gw.example.dev"}});
+        assert_eq!(route_from(Some(&plain)).url, USAGE_URL);
+        assert_eq!(route_from(None).url, USAGE_URL);
     }
 }

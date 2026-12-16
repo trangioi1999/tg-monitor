@@ -36,7 +36,7 @@ impl<T: Send + 'static> Job<T> {
 }
 
 impl Job<Response> {
-    pub fn get(url: String, headers: Vec<(&'static str, String)>) -> HttpJob {
+    pub fn get(url: String, headers: Vec<(String, String)>) -> HttpJob {
         Job::spawn(move || get_blocking(&url, &headers))
     }
 
@@ -48,7 +48,7 @@ impl Job<Response> {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn get_blocking(url: &str, headers: &[(&'static str, String)]) -> Response {
+fn get_blocking(url: &str, headers: &[(String, String)]) -> Response {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .http_status_as_error(false)
@@ -62,7 +62,7 @@ fn get_blocking(url: &str, headers: &[(&'static str, String)]) -> Response {
         .into();
     let mut req = agent.get(url);
     for (k, v) in headers {
-        req = req.header(*k, v.as_str());
+        req = req.header(k.as_str(), v.as_str());
     }
     match req.call() {
         Ok(mut resp) => {
@@ -80,7 +80,7 @@ fn get_blocking(url: &str, headers: &[(&'static str, String)]) -> Response {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn get_blocking(_url: &str, _headers: &[(&'static str, String)]) -> Response {
+fn get_blocking(_url: &str, _headers: &[(String, String)]) -> Response {
     let _ = TIMEOUT;
     Err("not supported on this platform".into())
 }

@@ -95,6 +95,7 @@ pub fn start(now: SystemTime) -> Result<HttpJob, UsageState> {
         ("Accept", "application/json".to_owned()),
         ("User-Agent", format!("tg-monitor/{}", env!("CARGO_PKG_VERSION"))),
     ];
+    let headers = headers.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
     Ok(HttpJob::get(usage_url(token.profile_arn.as_deref()), headers))
 }
 
