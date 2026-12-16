@@ -120,7 +120,39 @@ impl ClaudeProvider {
         let bridge = self.last.clone();
         match (&self.account, &bridge) {
             (Some(a @ UsageState::Available { .. }), _) => Some(a.clone()),
-            (_, Some(b @ UsageState::Available { .. })) => Some(b.clone()),
+            (
+                account,
+                Some(UsageState::Available {
+                    windows,
+                    as_of,
+                    plan,
+                    notes,
+                }),
+            ) => {
+                // The status line's numbers only change while Claude Code runs, so
+                // say why the account's own numbers are not shown.
+                let why = match account {
+                    Some(UsageState::Unavailable(r)) => r.as_str(),
+                    _ if self.account_enabled => "Checking your Claude account…",
+                    _ => "",
+                };
+                let mut notes = notes.clone();
+                if !why.is_empty() {
+                    notes.insert(
+                        0,
+                        format!(
+                            "{}Account usage: {why} Showing Claude Code's last status line.",
+                            crate::core::state::SHOWN_NOTE
+                        ),
+                    );
+                }
+                Some(UsageState::Available {
+                    windows: windows.clone(),
+                    as_of: *as_of,
+                    plan: plan.clone(),
+                    notes,
+                })
+            }
             // Signed in but the request failed: that is the more useful reason.
             (Some(UsageState::Unavailable(r)), _) if r != account::NO_SIGN_IN => self.account.clone(),
             _ => bridge.or_else(|| self.account.clone()),
@@ -265,6 +297,27 @@ mod tests {
         let state = p.poll_usage(&ctx).expect("new state");
         assert_eq!(state.primary().unwrap().percentage, 12.0);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn bridge_fallback_says_why_the_account_failed() {
+        let mut p = ClaudeProvider::new();
+        p.last = Some(UsageState::Available {
+            windows: vec![],
+            as_of: SystemTime::now(),
+            plan: None,
+            notes: vec!["Claude Code 2.1".into()],
+        });
+        p.account = Some(UsageState::Unavailable(account::EXPIRED.into()));
+        let state = p.combined().unwrap();
+        assert!(state.shown_note().unwrap().contains(account::EXPIRED));
+        p.account = Some(UsageState::Available {
+            windows: vec![],
+            as_of: SystemTime::now(),
+            plan: None,
+            notes: vec![],
+        });
+        assert_eq!(p.combined().unwrap().shown_note(), None);
     }
 
     #[test]

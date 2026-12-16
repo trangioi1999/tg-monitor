@@ -102,12 +102,38 @@ pub fn start(now: SystemTime) -> Result<HttpJob, UsageState> {
 pub fn finish(resp: http::Response, now: SystemTime) -> UsageState {
     match resp {
         Ok((200, body)) => parse(&body, now),
-        Ok((401, _)) => UsageState::Unavailable(EXPIRED.into()),
-        Ok((403, _)) => UsageState::Unavailable("This Claude sign-in has no plan usage to show.".into()),
-        Ok((429, _)) => UsageState::Unavailable("Claude usage: too many requests, retrying later.".into()),
-        Ok((code, _)) => UsageState::Unavailable(format!("Claude usage request failed (HTTP {code}).")),
-        Err(e) => UsageState::Unavailable(format!("Cannot reach api.anthropic.com: {}", short(&e))),
+        Ok((code, body)) => {
+            let detail = error_message(&body);
+            tracing::warn!("Claude usage request: HTTP {code} {detail}");
+            let detail = if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" ({detail})")
+            };
+            UsageState::Unavailable(match code {
+                401 => EXPIRED.into(),
+                403 => format!("Claude refused the usage request (HTTP 403){detail}."),
+                429 => "Claude says too many requests (HTTP 429); trying again in 10 min.".into(),
+                _ => format!("Claude usage request failed (HTTP {code}){detail}."),
+            })
+        }
+        Err(e) => {
+            tracing::warn!("Claude usage request failed: {e}");
+            UsageState::Unavailable(format!("Cannot reach api.anthropic.com: {}", short(&e)))
+        }
     }
+}
+
+/// The `error.message` of an API error answer, shortened. It says what is wrong
+/// with the request (never contains the token).
+fn error_message(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            let e = v.get("error")?;
+            e.get("message").or(Some(e))?.as_str().map(short)
+        })
+        .unwrap_or_default()
 }
 
 fn short(s: &str) -> String {
@@ -199,5 +225,14 @@ mod tests {
         assert!(
             matches!(finish(Ok((401, String::new())), SystemTime::now()), UsageState::Unavailable(m) if m == EXPIRED)
         );
+    }
+
+    #[test]
+    fn errors_carry_the_api_message() {
+        let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#;
+        let UsageState::Unavailable(m) = finish(Ok((403, body.into())), SystemTime::now()) else {
+            panic!()
+        };
+        assert!(m.contains("Rate limited") && m.contains("403"), "{m}");
     }
 }

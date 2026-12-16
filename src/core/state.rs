@@ -116,12 +116,31 @@ pub enum UsageState {
         as_of: SystemTime,
         /// Plan or account label when the source gives one (e.g. "KIRO PRO").
         plan: Option<String>,
-        /// Extra detail lines for the tooltip (e.g. bonus credits).
+        /// Extra detail lines for the tooltip (e.g. bonus credits). A line that
+        /// starts with [`SHOWN_NOTE`] is also shown under the usage in the widget.
         notes: Vec<String>,
     },
 }
 
+/// Marks a note the widget shows under the usage (without the mark).
+pub const SHOWN_NOTE: char = '!';
+
 impl UsageState {
+    pub fn as_of(&self) -> Option<SystemTime> {
+        match self {
+            UsageState::Available { as_of, .. } => Some(*as_of),
+            _ => None,
+        }
+    }
+
+    /// The note the widget shows under the usage, if any.
+    pub fn shown_note(&self) -> Option<&str> {
+        match self {
+            UsageState::Available { notes, .. } => notes.iter().find_map(|n| n.strip_prefix(SHOWN_NOTE)),
+            _ => None,
+        }
+    }
+
     pub fn windows(&self) -> &[UsageWindow] {
         match self {
             UsageState::Available { windows, .. } => windows,

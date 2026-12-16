@@ -355,6 +355,15 @@ fn row_for(p: &ProviderStatus, now: SystemTime) -> RowView {
                 Some(c) if windows.len() == 1 => row.credits = Some(c),
                 _ => row.meters = windows.iter().map(|w| meter_for(w, now)).collect(),
             }
+            row.note = p.usage.shown_note().map(|n| match p.usage.as_of() {
+                Some(t) if now.duration_since(t).is_ok_and(|d| d >= Duration::from_secs(600)) => {
+                    format!(
+                        "{n} Updated {} ago.",
+                        format_countdown(now.duration_since(t).unwrap_or_default())
+                    )
+                }
+                _ => n.to_owned(),
+            });
         }
         UsageState::Unavailable(_) if p.setup.is_some() => row.setup = p.setup.map(SetupView::of),
         UsageState::Unavailable(reason) => row.note = Some(reason.clone()),

@@ -1,6 +1,6 @@
 [package]
 name = "tg-monitor"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Lightweight native desktop widget that monitors AI coding agents and their usage"
 license = "MIT"
