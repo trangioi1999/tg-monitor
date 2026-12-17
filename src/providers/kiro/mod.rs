@@ -1,7 +1,8 @@
 //! Kiro CLI provider: session detection plus credit usage from `kiro-cli /usage`.
 //!
-//! The CLI's stored credentials and configuration are never read or modified. We
-//! only run the CLI's own `/usage` command. Kiro does not document it for
+//! Usage comes from Kiro's account endpoint (with `KIRO_API_KEY` when set, else
+//! Kiro's sign-in, see `account`), or else from the CLI's own `/usage` command.
+//! Nothing of Kiro's is modified. Kiro does not document it for
 //! non-interactive use, so failures are reported as Unavailable.
 
 pub mod account;
@@ -50,6 +51,10 @@ pub struct KiroProvider {
     /// whenever Kiro has a sign-in on this machine.
     account_job: Option<crate::providers::http::HttpJob>,
     account_enabled: bool,
+    /// The request in flight uses `KIRO_API_KEY` (not Kiro's sign-in).
+    key_job: bool,
+    /// Why the API key request failed, shown if the CLI cannot do better.
+    key_failure: Option<String>,
     next_due: Instant,
     force: bool,
     last: Option<UsageState>,
@@ -62,6 +67,8 @@ impl KiroProvider {
             job: None,
             account_job: None,
             account_enabled: true,
+            key_job: false,
+            key_failure: None,
             next_due: Instant::now(),
             force: true,
             last: None,
@@ -104,6 +111,31 @@ impl KiroProvider {
         }
     }
 
+    /// Runs `kiro-cli chat --no-interactive /usage`, passing on `KIRO_API_KEY` when
+    /// it is set only in the user's saved environment.
+    fn start_cli(&mut self, ctx: &UsageContext<'_>) -> Option<UsageState> {
+        let Some(cli) = locate("kiro-cli", ctx.cli_path) else {
+            if let Some(why) = self.key_failure.take() {
+                return self.report(UsageState::Unavailable(why));
+            }
+            self.setup = Some(SetupAction::InstallKiroCli);
+            return self.report(UsageState::Unavailable(CLI_MISSING.into()));
+        };
+        let key = if self.key_failure.is_some() && std::env::var_os(account::KEY_VAR).is_none() {
+            account::api_key()
+        } else {
+            None
+        };
+        let env: Vec<(&str, &str)> = key.as_deref().map(|k| (account::KEY_VAR, k)).into_iter().collect();
+        match CliJob::spawn_with(&cli, &["chat", "--no-interactive", "/usage"], &env, QUERY_TIMEOUT) {
+            Ok(job) => {
+                self.job = Some(job);
+                None
+            }
+            Err(e) => self.report(UsageState::Unavailable(format!("Cannot start kiro-cli: {e}"))),
+        }
+    }
+
     fn report(&mut self, state: UsageState) -> Option<UsageState> {
         if self.last.as_ref() == Some(&state) {
             return None;
@@ -129,13 +161,25 @@ impl Provider for KiroProvider {
             let resp = job.poll()?;
             self.account_job = None;
             self.setup = None;
-            return self.report(account::finish(resp, ctx.now));
+            if !self.key_job {
+                return self.report(account::finish(resp, ctx.now));
+            }
+            let state = account::finish_with_key(resp, ctx.now);
+            if let UsageState::Unavailable(why) = &state {
+                // Kiro CLI reads the same key: let it try `/usage` before giving up.
+                self.key_failure = Some(why.clone());
+                return self.start_cli(ctx);
+            }
+            return self.report(state);
         }
         if let Some(job) = self.job.as_mut() {
             let result = job.poll()?;
             self.job = None;
-            let state = self.finish(result, ctx.now);
+            let mut state = self.finish(result, ctx.now);
             self.setup = None;
+            if let (UsageState::Unavailable(cli), Some(key)) = (&state, self.key_failure.take()) {
+                state = UsageState::Unavailable(format!("{key} {cli}"));
+            }
             if state == UsageState::Unavailable(usage::NOT_SIGNED_IN.into()) {
                 self.setup = Some(SetupAction::SignInKiro);
                 self.next_due = Instant::now() + SIGN_IN_RETRY;
@@ -154,6 +198,16 @@ impl Provider for KiroProvider {
         };
         self.next_due = now + interval;
 
+        self.key_failure = None;
+        self.key_job = false;
+        // An API key is what the user chose for Kiro CLI: use it first.
+        if self.account_enabled
+            && let Some(key) = account::api_key()
+        {
+            self.key_job = true;
+            self.account_job = Some(account::start_with_key(&key));
+            return None;
+        }
         // Account usage covers the IDE, extensions and the CLI alike, and needs
         // no CLI run: use it whenever Kiro is signed in on this machine.
         if self.account_enabled && account::has_sign_in() {
@@ -169,17 +223,7 @@ impl Provider for KiroProvider {
             }
         }
 
-        let Some(cli) = locate("kiro-cli", ctx.cli_path) else {
-            self.setup = Some(SetupAction::InstallKiroCli);
-            return self.report(UsageState::Unavailable(CLI_MISSING.into()));
-        };
-        match CliJob::spawn(&cli, &["chat", "--no-interactive", "/usage"], QUERY_TIMEOUT) {
-            Ok(job) => {
-                self.job = Some(job);
-                None
-            }
-            Err(e) => self.report(UsageState::Unavailable(format!("Cannot start kiro-cli: {e}"))),
-        }
+        self.start_cli(ctx)
     }
 
     fn request_refresh(&mut self) {

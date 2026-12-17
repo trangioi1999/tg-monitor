@@ -115,6 +115,11 @@ pub fn open_path(path: &Path) {
 }
 
 /// Seconds to add to UTC to get local time.
+/// Only Windows keeps user environment variables outside the process environment.
+pub fn user_env(_name: &str) -> Option<String> {
+    None
+}
+
 pub fn utc_offset_secs() -> i32 {
     // SAFETY: localtime_r writes into the provided `tm`.
     unsafe {

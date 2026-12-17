@@ -225,6 +225,17 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
     // The older AI Monitor build registered itself under another name.
     system::migrate_legacy_autostart();
     settings.launch_at_login = system::is_launch_at_login();
+    // A new version unpacked to another folder: keep Claude usage connected to it.
+    if bench_secs.is_none() {
+        use crate::providers::claude::connect;
+        if let (Some(file), Ok(exe)) = (connect::settings_path(), std::env::current_exe()) {
+            match connect::repoint(&file, &exe, &data_dir) {
+                Ok(true) => tracing::info!("Claude status line now runs this copy of TG Monitor"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("cannot point Claude's status line at this copy: {e}"),
+            }
+        }
+    }
 
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(target_os = "macos")]

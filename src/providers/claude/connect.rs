@@ -66,8 +66,15 @@ fn current_command(settings: &Value) -> Option<&str> {
     settings.get("statusLine")?.get("command")?.as_str()
 }
 
+/// The file's text without a UTF-8 byte order mark, which Windows editors and
+/// PowerShell 5 add and JSON parsers reject.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(text.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(text))
+}
+
 fn read_command(settings_file: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(settings_file).ok()?;
+    let text = read_text(settings_file).ok()?;
     let v = serde_json::from_str::<Value>(&text).ok()?;
     current_command(&v).map(str::to_owned)
 }
@@ -84,7 +91,7 @@ pub fn is_connected_to(settings_file: &Path, exe: &Path) -> bool {
 }
 
 fn read_settings(path: &Path) -> Result<(Option<String>, Map<String, Value>), String> {
-    match std::fs::read_to_string(path) {
+    match read_text(path) {
         Ok(text) if text.trim().is_empty() => Ok((Some(text), Map::new())),
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(Value::Object(map)) => Ok((Some(text), map)),
@@ -139,6 +146,17 @@ pub fn connect(settings_file: &Path, exe: &Path, data_dir: &Path) -> Result<(), 
     line.insert("command".into(), Value::from(wanted));
     map.insert("statusLine".into(), Value::Object(line));
     write_settings(settings_file, original.as_deref(), map)
+}
+
+/// When Claude Code runs the bridge of another copy of this app (an older
+/// version unpacked elsewhere, or a moved one), points it at this executable.
+/// The user connected once already; only the path in that same command changes.
+/// Returns whether the file was changed.
+pub fn repoint(settings_file: &Path, exe: &Path, data_dir: &Path) -> Result<bool, String> {
+    if !is_connected(settings_file) || is_connected_to(settings_file, exe) {
+        return Ok(false);
+    }
+    connect(settings_file, exe, data_dir).map(|()| true)
 }
 
 /// Removes the bridge: restores the previous status line command, or removes the
@@ -263,6 +281,27 @@ mod tests {
             "~/.claude/line.sh",
             "the user's own command is kept"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn another_copys_bridge_is_repointed_and_a_bom_is_read() {
+        let dir = temp("repoint");
+        let file = dir.join("settings.json");
+        let exe = Path::new("C:\\New\\tg-monitor.exe");
+        std::fs::write(&file, "\u{feff}{\"model\":\"opus\"}").unwrap();
+        assert!(!repoint(&file, exe, &dir).unwrap(), "never connected: left alone");
+        std::fs::write(
+            &file,
+            "\u{feff}{\"model\":\"opus\",\"statusLine\":{\"type\":\"command\",\"command\":\"C:/Old/tg-monitor.exe statusline\"}}",
+        )
+        .unwrap();
+        assert!(is_connected(&file));
+        assert!(repoint(&file, exe, &dir).unwrap());
+        assert!(is_connected_to(&file, exe));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v["model"], "opus");
+        assert!(!repoint(&file, exe, &dir).unwrap(), "already this copy");
         std::fs::remove_dir_all(dir).ok();
     }
 

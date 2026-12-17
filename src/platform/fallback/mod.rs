@@ -56,6 +56,11 @@ pub mod system {
         Err(std::io::Error::other("not supported on this OS"))
     }
 
+    /// Only Windows keeps user environment variables outside the process environment.
+    pub fn user_env(_name: &str) -> Option<String> {
+        None
+    }
+
     pub fn utc_offset_secs() -> i32 {
         0
     }

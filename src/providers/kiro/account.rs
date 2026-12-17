@@ -9,6 +9,10 @@
 //!   region from the sign-in's profile ARN);
 //! - an expired token is reported, not renewed. Kiro renews it on its next use.
 //!
+//! A Kiro API key (`KIRO_API_KEY`, as Kiro CLI's headless mode reads it) is used
+//! instead when one is set: it is read from the environment each time, sent only
+//! to the same Kiro endpoint, and never stored or logged.
+//!
 //! The endpoint is not a documented public API. An answer without a usable
 //! used/limit pair is reported as Unavailable, never guessed.
 
@@ -48,6 +52,51 @@ pub fn token_from_json(text: &str) -> Option<Token> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
     })
+}
+
+/// The variable Kiro CLI reads its API key from.
+pub const KEY_VAR: &str = "KIRO_API_KEY";
+
+/// The Kiro API key from this app's environment, or, on Windows, from the user's
+/// saved environment (a key set with `setx` after the app started).
+pub fn api_key() -> Option<String> {
+    key_from(std::env::var(KEY_VAR).ok(), || crate::platform::system::user_env(KEY_VAR))
+}
+
+fn key_from(env: Option<String>, saved: impl FnOnce() -> Option<String>) -> Option<String> {
+    let clean = |v: String| Some(v.trim().to_owned()).filter(|v| !v.is_empty());
+    env.and_then(clean).or_else(|| saved().and_then(clean))
+}
+
+/// Usage request authorised by a Kiro API key. Kiro tells keys from sign-in
+/// tokens by the `tokentype` header; a key has no profile ARN.
+pub fn start_with_key(key: &str) -> HttpJob {
+    let headers = vec![
+        ("Authorization".to_owned(), format!("Bearer {key}")),
+        ("tokentype".to_owned(), "API_KEY".to_owned()),
+        ("Accept".to_owned(), "application/json".to_owned()),
+        ("User-Agent".to_owned(), format!("tg-monitor/{}", env!("CARGO_PKG_VERSION"))),
+    ];
+    HttpJob::get(usage_url(None), headers)
+}
+
+/// The answer to `start_with_key`. A refusal names the key, not a sign-in.
+pub fn finish_with_key(resp: http::Response, now: SystemTime) -> UsageState {
+    match resp {
+        Ok((200, body)) => match parse(&body, now) {
+            UsageState::Available { windows, as_of, plan, .. } => UsageState::Available {
+                windows,
+                as_of,
+                plan,
+                notes: vec!["From your Kiro account (KIRO_API_KEY)".into()],
+            },
+            other => other,
+        },
+        Ok((code @ (401 | 403), _)) => {
+            UsageState::Unavailable(format!("Kiro did not accept KIRO_API_KEY for usage (HTTP {code})."))
+        }
+        other => finish(other, now),
+    }
 }
 
 pub fn has_sign_in() -> bool {
@@ -209,6 +258,24 @@ pub fn parse(body: &str, now: SystemTime) -> UsageState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_key_comes_from_the_environment_then_the_saved_one() {
+        assert_eq!(key_from(Some(" ksk_a ".into()), || Some("ksk_b".into())).as_deref(), Some("ksk_a"));
+        assert_eq!(key_from(Some("  ".into()), || Some("ksk_b".into())).as_deref(), Some("ksk_b"));
+        assert_eq!(key_from(None, || None), None);
+    }
+
+    #[test]
+    fn a_refused_key_is_named() {
+        let s = finish_with_key(Ok((403, "{}".into())), SystemTime::now());
+        assert_eq!(s, UsageState::Unavailable("Kiro did not accept KIRO_API_KEY for usage (HTTP 403).".into()));
+        let body = r#"{"usageBreakdownList":[{"currentUsage":5,"usageLimit":50}]}"#;
+        let UsageState::Available { notes, .. } = finish_with_key(Ok((200, body.into())), SystemTime::now()) else {
+            panic!("expected usage")
+        };
+        assert_eq!(notes, ["From your Kiro account (KIRO_API_KEY)"]);
+    }
 
     #[test]
     fn url_uses_the_profile_region() {
