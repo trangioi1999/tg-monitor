@@ -117,7 +117,17 @@ pub fn user_env(name: &str) -> Option<String> {
     let mut size = 0u32;
     let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
     // SAFETY: valid strings; a size query with no output buffer.
-    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!("Environment"), &name, flags, None, None, Some(&mut size)) };
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Environment"),
+            &name,
+            flags,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
     if r != ERROR_SUCCESS || size < 2 {
         return None;
     }

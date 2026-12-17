@@ -39,6 +39,8 @@ pub static DESCRIPTOR: Descriptor = Descriptor {
 /// well above 30 s, or every query of a user with MCP servers times out.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(90);
 /// After a failed sign-in check, look again soon so the row updates once the user signs in.
+/// `kiro-cli whoami` only reads the local sign-in.
+const WHOAMI_TIMEOUT: Duration = Duration::from_secs(20);
 const SIGN_IN_RETRY: Duration = Duration::from_secs(60);
 /// Shown when Kiro is on this machine but the CLI, the only usage source, is not.
 pub const CLI_MISSING: &str = "Credits need Kiro CLI.";
@@ -47,6 +49,8 @@ const IDLE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 pub struct KiroProvider {
     job: Option<CliJob>,
+    /// `kiro-cli whoami` in flight, run before `/usage` when there is no API key.
+    whoami: Option<(CliJob, std::path::PathBuf)>,
     /// Account usage request in flight (see `account`). Used instead of the CLI
     /// whenever Kiro has a sign-in on this machine.
     account_job: Option<crate::providers::http::HttpJob>,
@@ -65,6 +69,7 @@ impl KiroProvider {
     pub fn new() -> KiroProvider {
         KiroProvider {
             job: None,
+            whoami: None,
             account_job: None,
             account_enabled: true,
             key_job: false,
@@ -126,8 +131,23 @@ impl KiroProvider {
         } else {
             None
         };
-        let env: Vec<(&str, &str)> = key.as_deref().map(|k| (account::KEY_VAR, k)).into_iter().collect();
-        match CliJob::spawn_with(&cli, &["chat", "--no-interactive", "/usage"], &env, QUERY_TIMEOUT) {
+        if key.is_none() && std::env::var_os(account::KEY_VAR).is_none() {
+            // Without a key, `kiro-cli chat` opens Kiro's sign-in page in the
+            // browser when the CLI is signed out. Ask `whoami` first, which only reports.
+            return match CliJob::spawn(&cli, &["whoami"], WHOAMI_TIMEOUT) {
+                Ok(job) => {
+                    self.whoami = Some((job, cli));
+                    None
+                }
+                Err(e) => self.report(UsageState::Unavailable(format!("Cannot start kiro-cli: {e}"))),
+            };
+        }
+        self.start_chat(&cli, key.as_deref())
+    }
+
+    fn start_chat(&mut self, cli: &std::path::Path, key: Option<&str>) -> Option<UsageState> {
+        let env: Vec<(&str, &str)> = key.map(|k| (account::KEY_VAR, k)).into_iter().collect();
+        match CliJob::spawn_with(cli, &["chat", "--no-interactive", "/usage"], &env, QUERY_TIMEOUT) {
             Ok(job) => {
                 self.job = Some(job);
                 None
@@ -170,6 +190,21 @@ impl Provider for KiroProvider {
                 self.key_failure = Some(why.clone());
                 return self.start_cli(ctx);
             }
+            return self.report(state);
+        }
+        if let Some((job, _)) = self.whoami.as_mut() {
+            let result = job.poll()?;
+            let (_, cli) = self.whoami.take()?;
+            if usage::signed_in(&result) {
+                return self.start_chat(&cli, None);
+            }
+            self.key_failure = None;
+            self.setup = Some(SetupAction::SignInKiro);
+            self.next_due = Instant::now() + SIGN_IN_RETRY;
+            let state = match result {
+                JobResult::Finished { .. } => UsageState::Unavailable(usage::NOT_SIGNED_IN_KEY.into()),
+                other => self.finish(other, ctx.now),
+            };
             return self.report(state);
         }
         if let Some(job) = self.job.as_mut() {
@@ -234,10 +269,13 @@ impl Provider for KiroProvider {
         if let Some(mut job) = self.job.take() {
             job.kill();
         }
+        if let Some((mut job, _)) = self.whoami.take() {
+            job.kill();
+        }
     }
 
     fn is_busy(&self) -> bool {
-        self.job.is_some() || self.account_job.is_some()
+        self.job.is_some() || self.whoami.is_some() || self.account_job.is_some()
     }
 
     fn setup(&self) -> Option<SetupAction> {

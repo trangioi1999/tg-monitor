@@ -60,7 +60,9 @@ pub const KEY_VAR: &str = "KIRO_API_KEY";
 /// The Kiro API key from this app's environment, or, on Windows, from the user's
 /// saved environment (a key set with `setx` after the app started).
 pub fn api_key() -> Option<String> {
-    key_from(std::env::var(KEY_VAR).ok(), || crate::platform::system::user_env(KEY_VAR))
+    key_from(std::env::var(KEY_VAR).ok(), || {
+        crate::platform::system::user_env(KEY_VAR)
+    })
 }
 
 fn key_from(env: Option<String>, saved: impl FnOnce() -> Option<String>) -> Option<String> {
@@ -75,7 +77,10 @@ pub fn start_with_key(key: &str) -> HttpJob {
         ("Authorization".to_owned(), format!("Bearer {key}")),
         ("tokentype".to_owned(), "API_KEY".to_owned()),
         ("Accept".to_owned(), "application/json".to_owned()),
-        ("User-Agent".to_owned(), format!("tg-monitor/{}", env!("CARGO_PKG_VERSION"))),
+        (
+            "User-Agent".to_owned(),
+            format!("tg-monitor/{}", env!("CARGO_PKG_VERSION")),
+        ),
     ];
     HttpJob::get(usage_url(None), headers)
 }
@@ -84,7 +89,9 @@ pub fn start_with_key(key: &str) -> HttpJob {
 pub fn finish_with_key(resp: http::Response, now: SystemTime) -> UsageState {
     match resp {
         Ok((200, body)) => match parse(&body, now) {
-            UsageState::Available { windows, as_of, plan, .. } => UsageState::Available {
+            UsageState::Available {
+                windows, as_of, plan, ..
+            } => UsageState::Available {
                 windows,
                 as_of,
                 plan,
@@ -261,15 +268,24 @@ mod tests {
 
     #[test]
     fn api_key_comes_from_the_environment_then_the_saved_one() {
-        assert_eq!(key_from(Some(" ksk_a ".into()), || Some("ksk_b".into())).as_deref(), Some("ksk_a"));
-        assert_eq!(key_from(Some("  ".into()), || Some("ksk_b".into())).as_deref(), Some("ksk_b"));
+        assert_eq!(
+            key_from(Some(" ksk_a ".into()), || Some("ksk_b".into())).as_deref(),
+            Some("ksk_a")
+        );
+        assert_eq!(
+            key_from(Some("  ".into()), || Some("ksk_b".into())).as_deref(),
+            Some("ksk_b")
+        );
         assert_eq!(key_from(None, || None), None);
     }
 
     #[test]
     fn a_refused_key_is_named() {
         let s = finish_with_key(Ok((403, "{}".into())), SystemTime::now());
-        assert_eq!(s, UsageState::Unavailable("Kiro did not accept KIRO_API_KEY for usage (HTTP 403).".into()));
+        assert_eq!(
+            s,
+            UsageState::Unavailable("Kiro did not accept KIRO_API_KEY for usage (HTTP 403).".into())
+        );
         let body = r#"{"usageBreakdownList":[{"currentUsage":5,"usageLimit":50}]}"#;
         let UsageState::Available { notes, .. } = finish_with_key(Ok((200, body.into())), SystemTime::now()) else {
             panic!("expected usage")

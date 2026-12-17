@@ -166,6 +166,24 @@ pub fn parse(text: &str) -> Result<KiroUsage, String> {
 
 /// Turns a failed run into a short, user-facing reason.
 pub const NOT_SIGNED_IN: &str = "Not signed in to Kiro CLI.";
+/// Kiro CLI is signed out and this app sees no `KIRO_API_KEY`.
+pub const NOT_SIGNED_IN_KEY: &str =
+    "Kiro CLI is signed out and TG Monitor sees no KIRO_API_KEY. Save the key with setx, then restart TG Monitor.";
+
+/// Whether `kiro-cli whoami` reports a sign-in.
+pub fn signed_in(result: &crate::providers::cli::JobResult) -> bool {
+    match result {
+        crate::providers::cli::JobResult::Finished {
+            success,
+            stdout,
+            stderr,
+        } => {
+            let all = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+            *success && !all.contains("not logged in") && !all.contains("not signed in")
+        }
+        _ => false,
+    }
+}
 
 /// kiro-cli exited normally but printed no credits: say so, with its first
 /// error line if it printed one (e.g. a broken agent config of another tool).
@@ -243,6 +261,20 @@ mod tests {
     fn unknown_output_is_an_error_not_a_guess() {
         assert!(parse("Welcome to Kiro!\nType /help").is_err());
         assert!(parse("Monthly credits:\nunavailable").is_err());
+    }
+
+    #[test]
+    fn whoami_results() {
+        use crate::providers::cli::JobResult;
+        let done = |success, out: &str| JobResult::Finished {
+            success,
+            stdout: out.into(),
+            stderr: String::new(),
+        };
+        assert!(signed_in(&done(true, "Logged in with Builder ID")));
+        assert!(!signed_in(&done(true, "Not logged in")));
+        assert!(!signed_in(&done(false, "")));
+        assert!(!signed_in(&JobResult::TimedOut));
     }
 
     #[test]
