@@ -1,7 +1,7 @@
 //! Rasterizes a `Scene` into a premultiplied RGBA pixmap at a given scale factor.
 //! The pixmap is reused between frames when the size does not change.
 
-use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
 
 use super::icons;
 use super::scene::{Item, Rect, Scene};
@@ -145,14 +145,26 @@ impl Renderer {
                     fraction,
                     color,
                     track,
+                    dashed,
                 } => {
                     let s = Stroke {
                         width: *width,
                         line_cap: LineCap::Round,
                         ..Stroke::default()
                     };
+                    let track_stroke = if *dashed {
+                        // Twelve dashes around the circle.
+                        let step = std::f32::consts::TAU * r / 12.0;
+                        Stroke {
+                            line_cap: LineCap::Butt,
+                            dash: StrokeDash::new(vec![step * 0.55, step * 0.45], 0.0),
+                            ..s.clone()
+                        }
+                    } else {
+                        s.clone()
+                    };
                     if let Some(p) = PathBuilder::from_circle(*cx, *cy, *r) {
-                        pm.stroke_path(&p, &paint(*track), &s, t, None);
+                        pm.stroke_path(&p, &paint(*track), &track_stroke, t, None);
                     }
                     let f = fraction.clamp(0.0, 1.0);
                     if f > 0.0

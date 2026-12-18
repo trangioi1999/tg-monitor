@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use super::config::Settings;
-use super::state::{Activity, ProviderStatus, Session, SharedSnapshot, Snapshot, StopState, UsageState};
+use super::state::{Activity, ProviderId, ProviderStatus, Session, SharedSnapshot, Snapshot, StopState, UsageState};
 use crate::monitor::process::ProcessTable;
 use crate::monitor::scanner::{ProcessScanner, StopRequest, stop_session};
 use crate::providers::{Provider, UsageContext, registry};
@@ -193,7 +193,18 @@ impl Monitor {
         self.metrics = scanner.self_metrics();
         self.machine = scanner.machine_metrics();
         self.update_stops(&table);
+        let wants_context = self
+            .statuses
+            .iter()
+            .zip(&roots)
+            .any(|(s, r)| s.id == ProviderId::Claude && !r.is_empty());
+        let contexts = if wants_context {
+            crate::providers::claude::statusline::load_contexts(&self.data_dir, now_unix())
+        } else {
+            Vec::new()
+        };
         for (status, roots) in self.statuses.iter_mut().zip(roots) {
+            let is_claude = status.id == ProviderId::Claude;
             let mut sessions: Vec<Session> = roots
                 .iter()
                 .filter_map(|pid| table.get(*pid))
@@ -203,6 +214,11 @@ impl Monitor {
                     cwd: dirs.get(&p.pid).cloned(),
                     host: table.host_of(p.pid),
                     stop: stop_state(&self.stops, p.pid),
+                    context: if is_claude {
+                        context_of(&contexts, p.pid, p.start_time)
+                    } else {
+                        None
+                    },
                 })
                 .collect();
             sessions.sort_by_key(|s| (s.start_time, s.pid));
@@ -400,6 +416,24 @@ fn run<S: SnapshotSink>(settings: Settings, data_dir: PathBuf, sink: S, rx: Rece
     m.providers.iter_mut().for_each(|p| p.shutdown());
 }
 
+fn now_unix() -> i64 {
+    crate::providers::claude::statusline::now_secs()
+}
+
+/// The newest context record written from inside this session. The process
+/// must have started before the record, so a reused PID never matches.
+fn context_of(
+    records: &[crate::providers::claude::statusline::ContextRecord],
+    pid: u32,
+    start_time: u64,
+) -> Option<crate::core::state::ContextUsage> {
+    records
+        .iter()
+        .filter(|r| r.pids.contains(&pid) && r.updated_at + 5 >= start_time as i64)
+        .max_by_key(|r| r.updated_at)
+        .map(|r| r.usage())
+}
+
 /// One process scan, as JSON: sessions per provider (each with the terminal or
 /// editor it runs in) and the matched processes
 /// (pid, parent, name, executable path, script path). Used by `tg-monitor --scan`
@@ -441,6 +475,30 @@ pub fn scan_report(settings: &Settings) -> serde_json::Value {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn context_goes_to_the_session_above_the_bridge() {
+        use crate::providers::claude::statusline::ContextRecord;
+        let rec = |pids: Vec<u32>, at, pct| ContextRecord {
+            format: 1,
+            updated_at: at,
+            model: None,
+            used_percentage: pct,
+            used_tokens: 1,
+            window_tokens: 2,
+            pids,
+        };
+        let records = [
+            rec(vec![900, 100, 1], 2_000, 10.0),
+            rec(vec![901, 100, 1], 2_500, 20.0),
+            rec(vec![902, 200, 1], 1_000, 30.0),
+        ];
+        // The newest record written below session 100.
+        assert_eq!(context_of(&records, 100, 1_500).unwrap().used_percentage, 20.0);
+        // PID 200 now belongs to a process that started after the record: not its data.
+        assert!(context_of(&records, 200, 5_000).is_none());
+        assert!(context_of(&records, 300, 0).is_none());
+    }
 
     struct Collect(Arc<Mutex<Vec<SharedSnapshot>>>);
     impl SnapshotSink for Collect {

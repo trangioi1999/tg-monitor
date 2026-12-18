@@ -8,6 +8,12 @@
 //! The bridge keeps only those fields, plus a timestamp and the Claude Code version.
 //! It writes them atomically to the app data directory. The bridge never sees or
 //! stores credentials, prompts, or transcripts.
+//!
+//! The payload also carries `context_window`: how full this session's context is.
+//! The bridge stores those numbers, the model name and the process IDs above it
+//! in one small file per session ([`CONTEXT_DIR`]), so the widget can show them
+//! on the right session. Reading them costs no tokens: Claude Code runs the
+//! status line locally after each reply.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -27,6 +33,10 @@ pub struct SeenRecord {
     pub version: Option<String>,
     pub rate_limits: bool,
 }
+/// One file per session, named after its session ID.
+pub const CONTEXT_DIR: &str = "claude-sessions";
+/// Session files untouched for this long are deleted.
+const CONTEXT_KEEP_SECS: i64 = 7 * 24 * 3600;
 /// Upper bound for the stdin payload. The real payload is a few KB.
 const MAX_INPUT: u64 = 1 << 20;
 
@@ -73,12 +83,132 @@ pub struct StatusLineInput {
     pub version: Option<String>,
     #[serde(default)]
     pub model: Option<Model>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub context_window: Option<ContextWindow>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 pub struct Model {
     #[serde(default)]
     pub display_name: Option<String>,
+}
+
+/// `context_window` of the payload. Every field may be null early in a session.
+#[derive(Debug, Deserialize, Default)]
+pub struct ContextWindow {
+    #[serde(default)]
+    pub total_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub context_window_size: Option<u64>,
+    #[serde(default)]
+    pub used_percentage: Option<f64>,
+}
+
+/// What the bridge stores for one session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextRecord {
+    pub format: u32,
+    pub updated_at: i64,
+    pub model: Option<String>,
+    pub used_percentage: f64,
+    pub used_tokens: u64,
+    pub window_tokens: u64,
+    /// The bridge's parent, grandparent… One of them is the Claude Code session.
+    pub pids: Vec<u32>,
+}
+
+impl ContextRecord {
+    pub fn usage(&self) -> crate::core::state::ContextUsage {
+        crate::core::state::ContextUsage {
+            model: self.model.clone(),
+            used_percentage: self.used_percentage,
+            used_tokens: self.used_tokens,
+            window_tokens: self.window_tokens,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+/// The context record for this payload, when it has a session ID and a window size.
+/// Before the first reply Claude Code sends nulls and zeros: no record then.
+pub fn context_from_input(input: &StatusLineInput, now: i64, pids: Vec<u32>) -> Option<(String, ContextRecord)> {
+    let id: String = input
+        .session_id
+        .as_deref()?
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    let cw = input.context_window.as_ref()?;
+    let window = cw.context_window_size.filter(|w| *w > 0)?;
+    let used = cw.total_input_tokens.unwrap_or(0);
+    if id.is_empty() || used == 0 {
+        return None;
+    }
+    let pct = cw
+        .used_percentage
+        .unwrap_or(used as f64 * 100.0 / window as f64)
+        .clamp(0.0, 100.0);
+    Some((
+        id,
+        ContextRecord {
+            format: 1,
+            updated_at: now,
+            model: input.model.as_ref().and_then(|m| m.display_name.clone()),
+            used_percentage: pct,
+            used_tokens: used,
+            window_tokens: window,
+            pids,
+        },
+    ))
+}
+
+/// The process IDs above this one, nearest first.
+fn ancestor_pids() -> Vec<u32> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let (Ok(mut sys), Ok(me)) = (System::new(), sysinfo::get_current_pid()) else {
+        return Vec::new();
+    };
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let mut out = Vec::new();
+    let mut cur = me;
+    while out.len() < 8 {
+        let Some(parent) = sys.process(cur).and_then(|p| p.parent()) else {
+            break;
+        };
+        if parent.as_u32() == 0 || out.contains(&parent.as_u32()) {
+            break;
+        }
+        out.push(parent.as_u32());
+        cur = parent;
+    }
+    out
+}
+
+/// Every session's context record in `data_dir`, deleting those too old to matter.
+pub fn load_contexts(data_dir: &Path, now: i64) -> Vec<ContextRecord> {
+    let Ok(entries) = std::fs::read_dir(data_dir.join(CONTEXT_DIR)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let rec = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<ContextRecord>(&b).ok());
+        match rec {
+            Some(r) if now - r.updated_at < CONTEXT_KEEP_SECS => out.push(r),
+            _ => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    out
 }
 
 /// What the bridge persists for the widget.
@@ -151,6 +281,14 @@ pub fn run(data_dir: &Path, args: &[String]) -> i32 {
         && let Ok(json) = serde_json::to_vec(&record)
     {
         let _ = crate::storage::settings::write_atomic(&data_dir.join(USAGE_FILE), &json);
+    }
+    if input.context_window.is_some()
+        && let Some((id, record)) = context_from_input(&input, now_secs(), ancestor_pids())
+        && let Ok(json) = serde_json::to_vec(&record)
+    {
+        let dir = data_dir.join(CONTEXT_DIR);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = crate::storage::settings::write_atomic(&dir.join(format!("{id}.json")), &json);
     }
 
     let chain = args
@@ -287,6 +425,65 @@ mod tests {
         let s = rec.rate_limits.spend_limit.unwrap();
         assert_eq!(s.limit_usd, Some(500.0));
         assert_eq!(s.period.as_deref(), Some("monthly"));
+    }
+
+    #[test]
+    fn context_record_per_session() {
+        let input: StatusLineInput = serde_json::from_str(
+            r#"{"session_id":"ab/../c1","model":{"display_name":"Opus"},
+                "transcript_path":"/secret/t.jsonl",
+                "context_window":{"total_input_tokens":322500,"total_output_tokens":900,
+                  "context_window_size":400000,"used_percentage":81,"remaining_percentage":19,
+                  "current_usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4}}}"#,
+        )
+        .unwrap();
+        let (id, rec) = context_from_input(&input, 7, vec![10, 20]).unwrap();
+        assert_eq!(id, "abc1");
+        assert_eq!(rec.used_percentage, 81.0);
+        assert_eq!((rec.used_tokens, rec.window_tokens), (322_500, 400_000));
+        assert_eq!(rec.model.as_deref(), Some("Opus"));
+        assert!(!serde_json::to_string(&rec).unwrap().contains("secret"));
+
+        // Null percentage early on: computed from the tokens.
+        let input: StatusLineInput = serde_json::from_str(
+            r#"{"session_id":"s","context_window":{"total_input_tokens":50000,"context_window_size":200000,"used_percentage":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(context_from_input(&input, 0, vec![]).unwrap().1.used_percentage, 25.0);
+        // Before the first reply: zeros, no record.
+        let input: StatusLineInput = serde_json::from_str(
+            r#"{"session_id":"s","context_window":{"total_input_tokens":0,"context_window_size":200000,"current_usage":null}}"#,
+        )
+        .unwrap();
+        assert!(context_from_input(&input, 0, vec![]).is_none());
+    }
+
+    #[test]
+    fn loads_and_prunes_context_files() {
+        let dir = std::env::temp_dir().join(format!("tgm-ctx-{}", std::process::id()));
+        let sub = dir.join(CONTEXT_DIR);
+        std::fs::create_dir_all(&sub).unwrap();
+        let rec = |at| ContextRecord {
+            format: 1,
+            updated_at: at,
+            model: None,
+            used_percentage: 10.0,
+            used_tokens: 1,
+            window_tokens: 10,
+            pids: vec![1],
+        };
+        std::fs::write(sub.join("new.json"), serde_json::to_vec(&rec(1_000_000)).unwrap()).unwrap();
+        std::fs::write(sub.join("old.json"), serde_json::to_vec(&rec(0)).unwrap()).unwrap();
+        std::fs::write(sub.join("bad.json"), b"{").unwrap();
+        let got = load_contexts(&dir, 1_000_100);
+        assert_eq!(got, vec![rec(1_000_000)]);
+        assert!(!sub.join("old.json").exists() && !sub.join("bad.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn this_process_has_ancestors() {
+        assert!(!ancestor_pids().is_empty());
     }
 
     #[test]

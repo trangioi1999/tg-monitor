@@ -3,7 +3,10 @@
 
 use super::scene::{Align, Canvas, Hit, IconKind, Measure, Rect, Scene, Weight, shadow_margin};
 use super::theme::{CARD_WIDTH, EXPANDED_WIDTH, PILL_HEIGHT, Palette, RADIUS, Rgba};
-use super::view::{FooterView, MeterView, PillPin, RowStatus, RowView, SessionRowState, SessionView, ViewModel};
+use super::view::{
+    ContextLevel, ContextRing, FooterView, MeterView, PillPin, RowStatus, RowView, SessionRowState, SessionView,
+    ViewModel,
+};
 use crate::core::config::WindowMode;
 use crate::core::state::ProviderId;
 
@@ -26,6 +29,8 @@ pub struct WidgetState {
     pub open_sessions: u8,
     /// The session (PID) whose line asks "Stop …?".
     pub confirm: Option<u32>,
+    /// The session (PID) whose context card was clicked open.
+    pub context: Option<u32>,
 }
 
 impl WidgetState {
@@ -37,6 +42,7 @@ impl WidgetState {
             refreshing: false,
             open_sessions: 0,
             confirm: None,
+            context: None,
         }
     }
 
@@ -52,6 +58,7 @@ impl WidgetState {
     pub fn toggle_sessions(&mut self, id: ProviderId) {
         self.open_sessions ^= Self::bit(id);
         self.confirm = None;
+        self.context = None;
     }
 }
 
@@ -439,6 +446,7 @@ fn session_line(c: &mut Canvas, s: &SessionView, st: &WidgetState, x: f32, right
                 Hit::SessionRow(s.pid),
                 Hit::SessionFolder(s.pid),
                 Hit::SessionStop(s.pid),
+                Hit::SessionContext(s.pid),
             ];
             let hovered = c.hover.is_some_and(|h| row_hits.contains(&h));
             if hovered {
@@ -475,8 +483,14 @@ fn session_line(c: &mut Canvas, s: &SessionView, st: &WidgetState, x: f32, right
             if s.has_folder {
                 c.hit(folder, Hit::SessionFolder(s.pid));
             }
+            let tx = match &s.context {
+                Some(ring) => {
+                    context_ring(c, ring, s.pid, st, x + 4.0, y + 3.0);
+                    x + 40.0
+                }
+                None => x + 8.0,
+            };
             c.hit(Rect::new(x, y, w, h), Hit::SessionRow(s.pid));
-            let tx = x + 8.0;
             let uptime_w = c.width(&s.uptime, 11.0, Weight::Regular);
             c.text(
                 text_right,
@@ -508,6 +522,134 @@ fn session_line(c: &mut Canvas, s: &SessionView, st: &WidgetState, x: f32, right
             h
         }
     }
+}
+
+/// Ring colour for a context level: green, amber, red.
+fn level_color(pal: &Palette, level: ContextLevel) -> Rgba {
+    match level {
+        ContextLevel::Ok => pal.green_dot,
+        ContextLevel::Warn => pal.amber,
+        ContextLevel::High => pal.red,
+    }
+}
+
+/// The 32×32 context button at (x, y): a ring with the percentage inside,
+/// or a dashed ring while nothing is known.
+fn context_ring(c: &mut Canvas, ring: &ContextRing, pid: u32, st: &WidgetState, x: f32, y: f32) {
+    let pal = c.pal;
+    let r = Rect::new(x, y, 32.0, 32.0);
+    let (cx, cy) = (x + 16.0, y + 16.0);
+    if c.hovered(Hit::SessionContext(pid)) || st.context == Some(pid) {
+        c.fill(r, 16.0, pal.hover);
+    }
+    match ring {
+        ContextRing::Known(v) => {
+            c.ring(cx, cy, 11.0, 2.5, v.fraction, level_color(pal, v.level));
+            c.text(
+                cx,
+                cy + 3.2,
+                8.5,
+                Weight::Semibold,
+                pal.text,
+                v.label.clone(),
+                Align::Center,
+            );
+        }
+        ContextRing::Waiting => c.dashed_ring(cx, cy, 11.0, 1.5, pal.faint),
+    }
+    c.hit(r, Hit::SessionContext(pid));
+}
+
+const CONTEXT_CARD_W: f32 = 244.0;
+
+/// The context card of the session whose ring is hovered or was clicked,
+/// next to that ring, above everything else. `top` and `bottom` bound the panel.
+fn context_card(c: &mut Canvas, vm: &ViewModel, st: &WidgetState, top: f32, bottom: f32) {
+    let pal = c.pal;
+    let pid = match c.hover {
+        Some(Hit::SessionContext(pid)) => pid,
+        _ => match st.context {
+            Some(pid) => pid,
+            None => return,
+        },
+    };
+    let Some(anchor) = c
+        .hits
+        .iter()
+        .find(|(_, h)| *h == Hit::SessionContext(pid))
+        .map(|(r, _)| *r)
+    else {
+        return;
+    };
+    let Some(s) = vm.rows.iter().flat_map(|r| &r.sessions).find(|s| s.pid == pid) else {
+        return;
+    };
+    let Some(ring) = &s.context else { return };
+    const NOTE: &str = "From Claude Code's status line, after each reply. No tokens are used to read it.";
+    const WAITING: &str = "Shows up after Claude's next reply in this session. It comes from Claude Code's status line, so connect Claude in Settings if it never does.";
+
+    let x = anchor.x;
+    let inner = CONTEXT_CARD_W - 24.0;
+    // Laid out once to measure, then again in place.
+    let layout = |k: &mut Canvas, x: f32, y0: f32| -> f32 {
+        let l = x + 12.0;
+        let r = l + inner;
+        k.text(l, y0 + 22.0, 12.0, Weight::Semibold, pal.text, "Context", Align::Left);
+        let y = match ring {
+            ContextRing::Known(v) => {
+                if let Some(model) = &v.model {
+                    k.text(
+                        r,
+                        y0 + 22.0,
+                        11.0,
+                        Weight::Regular,
+                        pal.sub,
+                        model.clone(),
+                        Align::Right,
+                    );
+                }
+                let color = level_color(pal, v.level);
+                k.text(l, y0 + 48.0, 18.0, Weight::Bold, color, v.used.clone(), Align::Left);
+                k.text(
+                    r,
+                    y0 + 48.0,
+                    11.0,
+                    Weight::Regular,
+                    pal.sub,
+                    v.tokens.clone(),
+                    Align::Right,
+                );
+                k.bar(Rect::new(l, y0 + 57.0, inner, 5.0), v.fraction, color);
+                let mut y = y0 + 66.0;
+                for (label, value) in [("Free", &v.free), ("Project", &s.title), ("Updated", &v.updated)] {
+                    y += 18.0;
+                    k.text(l, y, 11.0, Weight::Regular, pal.sub, label, Align::Left);
+                    let vw = k.width(value, 11.0, Weight::Semibold).min(inner - 64.0);
+                    k.text_fit(r - vw, y, 11.0, Weight::Semibold, pal.text, value.clone(), vw);
+                }
+                y += 10.0;
+                k.rule(l, r, y);
+                paragraph(k, NOTE, 10.5, pal.faint, l, inner, y + 2.0, 14.0)
+            }
+            ContextRing::Waiting => paragraph(k, WAITING, 11.0, pal.sub, l, inner, y0 + 28.0, 15.0),
+        };
+        y + 10.0 - y0
+    };
+    let h = layout(&mut Canvas::new(pal, c.m, None), x, 0.0);
+    // Below the ring when it fits, else above it, else as low as the panel allows.
+    let below = anchor.bottom() + 4.0;
+    let card_y = if below + h <= bottom - 6.0 {
+        below
+    } else if anchor.y - 4.0 - h >= top + 6.0 {
+        anchor.y - 4.0 - h
+    } else {
+        (bottom - 6.0 - h).max(top + 6.0)
+    };
+    let card = Rect::new(x, card_y, CONTEXT_CARD_W, h);
+    c.floating_card(card, 10.0);
+    layout(c, x, card_y);
+    // The card keeps its ring's hover, and covers the lines under it.
+    c.hits.insert(0, (card, Hit::SessionContext(pid)));
 }
 
 /// The session list under a provider's status line. Returns the y below it.
@@ -714,6 +856,7 @@ fn expanded(vm: &ViewModel, st: &WidgetState, pal: &Palette, m: &dyn Measure) ->
 
     footer(&mut c, &vm.footer, x0, y, w);
     y += FOOTER_H;
+    context_card(&mut c, vm, st, y0, y);
 
     let h = y - y0;
     let mut frame = Canvas::new(pal, m, st.hover);
@@ -741,9 +884,6 @@ fn pill_width(vm: &ViewModel, m: &dyn Measure) -> f32 {
 fn card_height(vm: &ViewModel) -> f32 {
     let cv = &vm.compact;
     let mut h = 10.0 + 16.0 + 8.0;
-    if !cv.card_sessions.is_empty() {
-        h += cv.card_sessions.len() as f32 * 18.0 + if cv.card_more > 0 { 18.0 } else { 0.0 } + 6.0;
-    }
     if !cv.card_meters.is_empty() {
         h += cv.card_meters.len() as f32 * 20.0 - 6.0;
     } else if cv.card_line.is_some() {
@@ -753,9 +893,6 @@ fn card_height(vm: &ViewModel) -> f32 {
     }
     if !cv.others.is_empty() {
         h += 10.0 + 8.0 + cv.others.len() as f32 * 22.0 - 6.0;
-    }
-    if !cv.card_sessions.is_empty() {
-        h += 22.0;
     }
     h + 10.0
 }
@@ -867,49 +1004,6 @@ fn compact(vm: &ViewModel, st: &WidgetState, pal: &Palette, m: &dyn Measure) -> 
             right - ix - 24.0,
         );
         let mut y = cy0 + 10.0 + 16.0 + 8.0;
-        if !cv.card_sessions.is_empty() {
-            // "tg-monitor  Windows Terminal       42m"
-            for sv in &cv.card_sessions {
-                let uw = c.width(&sv.uptime, 11.0, Weight::Regular);
-                c.text(
-                    right,
-                    y + 11.5,
-                    11.0,
-                    Weight::Regular,
-                    pal.faint,
-                    sv.uptime.clone(),
-                    Align::Right,
-                );
-                let avail = right - uw - 8.0 - ix;
-                let tw = c.width(&sv.title, 11.0, Weight::Semibold).min(avail * 0.6);
-                c.text_fit(ix, y + 11.5, 11.0, Weight::Semibold, pal.text, sv.title.clone(), tw);
-                if !sv.host.is_empty() {
-                    c.text_fit(
-                        ix + tw + 6.0,
-                        y + 11.5,
-                        11.0,
-                        Weight::Regular,
-                        pal.sub,
-                        sv.host.clone(),
-                        avail - tw - 6.0,
-                    );
-                }
-                y += 18.0;
-            }
-            if cv.card_more > 0 {
-                c.text(
-                    ix,
-                    y + 11.5,
-                    11.0,
-                    Weight::Regular,
-                    pal.sub,
-                    format!("+{} more", cv.card_more),
-                    Align::Left,
-                );
-                y += 18.0;
-            }
-            y += 6.0;
-        }
         if !cv.card_meters.is_empty() {
             y = meter_grid(&mut c, &cv.card_meters, brand.accent, ix, right, y);
         } else if let Some(line) = &cv.card_line {
@@ -952,17 +1046,6 @@ fn compact(vm: &ViewModel, st: &WidgetState, pal: &Palette, m: &dyn Measure) -> 
                 );
                 y += 16.0;
             }
-        }
-        if !cv.card_sessions.is_empty() {
-            c.text(
-                cx0 + CARD_WIDTH / 2.0,
-                y + 18.0,
-                10.5,
-                Weight::Regular,
-                pal.faint,
-                "Click the pill to manage sessions",
-                Align::Center,
-            );
         }
         height += card_h + 8.0;
     }
@@ -1106,6 +1189,7 @@ mod tests {
             cwd: Some(std::path::PathBuf::from(format!("/work/project-{pid}"))),
             host: Some("Windows Terminal".into()),
             stop,
+            context: None,
         };
         claude.sessions = vec![
             mk(10, StopState::Running),
@@ -1114,6 +1198,16 @@ mod tests {
                 12,
                 StopState::Failed("No permission. Close it in its own window.".into()),
             ),
+            Session {
+                context: Some(crate::core::state::ContextUsage {
+                    model: Some("Opus".into()),
+                    used_percentage: 81.0,
+                    used_tokens: 322_500,
+                    window_tokens: 400_000,
+                    updated_at: crate::providers::claude::statusline::now_secs(),
+                }),
+                ..mk(13, StopState::Running)
+            },
         ];
         ViewModel::build(
             &Snapshot::empty(vec![claude]),
@@ -1162,6 +1256,43 @@ mod tests {
     }
 
     #[test]
+    fn context_ring_and_card() {
+        let v = vm_with_sessions();
+        let mut st = WidgetState::new(WindowMode::Expanded);
+        st.toggle_sessions(ProviderId::Claude);
+        let open = build(&v, &st, &DARK, &ApproxMeasure);
+        // Claude sessions all get a ring: dashed until the first reply, else the percentage.
+        let ring = open.hit_rect(Hit::SessionContext(13)).expect("ring");
+        assert!(open.hit_rect(Hit::SessionContext(10)).is_some(), "waiting ring");
+        assert!(open.texts().any(|t| t == "81"));
+        assert!(!open.texts().any(|t| t == "Context"), "no card until hovered");
+        let (rx, ry) = ring.center();
+        assert_eq!(open.hit_test(rx, ry), Some(Hit::SessionContext(13)));
+
+        st.hover = Some(Hit::SessionContext(13));
+        let hovered = build(&v, &st, &DARK, &ApproxMeasure);
+        for t in ["Context", "Opus", "81% used", "322.5K / 400K", "77.5K", "just now"] {
+            assert!(hovered.texts().any(|x| x == t), "{t}");
+        }
+        assert_eq!(hovered.height, open.height, "the card floats over the panel");
+        // The card is the first hit, inside the panel, and keeps the hover.
+        let (card, hit) = hovered.hits[0];
+        assert_eq!(hit, Hit::SessionContext(13));
+        let mg = shadow_margin();
+        assert!(card.x >= mg && card.right() <= mg + EXPANDED_WIDTH);
+        assert!(card.y >= mg && card.bottom() <= hovered.height - mg);
+
+        // Clicked open: shown without hover. The waiting ring explains itself.
+        st.hover = None;
+        st.context = Some(10);
+        let pinned = build(&v, &st, &DARK, &ApproxMeasure);
+        assert!(pinned.texts().any(|t| t == "Context"));
+        assert!(!pinned.texts().any(|t| t.ends_with("used")));
+        st.toggle_sessions(ProviderId::Claude);
+        assert_eq!(st.context, None, "closing the list closes the card");
+    }
+
+    #[test]
     fn session_list_fits_the_window() {
         let v = vm_with_sessions();
         let mut st = WidgetState::new(WindowMode::Expanded);
@@ -1178,16 +1309,5 @@ mod tests {
                 );
             }
         }
-        let card = build(
-            &v,
-            &WidgetState {
-                card: Some(CardSide::Below),
-                ..WidgetState::new(WindowMode::Compact)
-            },
-            &DARK,
-            &ApproxMeasure,
-        );
-        assert!(card.texts().any(|t| t == "project-10"));
-        assert!(card.texts().any(|t| t == "Click the pill to manage sessions"));
     }
 }

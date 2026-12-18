@@ -7,8 +7,8 @@ use crate::core::config::{FooterMode, Settings};
 use std::path::Path;
 
 use crate::core::state::{
-    MachineMetrics, ProviderId, ProviderStatus, Session, SetupAction, Snapshot, StopState, UsagePeriod, UsageState,
-    UsageWindow,
+    ContextUsage, MachineMetrics, ProviderId, ProviderStatus, Session, SetupAction, Snapshot, StopState, UsagePeriod,
+    UsageState, UsageWindow,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,13 +111,92 @@ pub struct SessionView {
     pub title: String,
     /// Where it runs and the folder: "Windows Terminal · ~/code/tg-monitor".
     pub detail: String,
-    /// The terminal or editor alone, for the pill's hover card.
-    pub host: String,
     /// How long it has run: "42m", "2h 5m".
     pub uptime: String,
     pub state: SessionRowState,
     /// The folder is known, so "Open folder" can be offered.
     pub has_folder: bool,
+    /// The context ring. `None` for agents that do not report context.
+    pub context: Option<ContextRing>,
+}
+
+/// How full the context ring is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextLevel {
+    /// Under 60%.
+    Ok,
+    /// 60–85%.
+    Warn,
+    /// Over 85%: Claude Code compacts soon.
+    High,
+}
+
+/// A session's context ring, and the card shown on hover or click.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContextRing {
+    /// The agent reports context, but this session has not replied yet
+    /// (or the status line is not connected): a dashed ring.
+    Waiting,
+    Known(ContextView),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextView {
+    pub fraction: f32,
+    /// "81", inside the ring.
+    pub label: String,
+    pub level: ContextLevel,
+    pub model: Option<String>,
+    /// "81% used".
+    pub used: String,
+    /// "322.5K / 400K".
+    pub tokens: String,
+    /// "77.5K".
+    pub free: String,
+    /// "2m ago".
+    pub updated: String,
+}
+
+impl ContextView {
+    pub fn of(c: &ContextUsage, now: SystemTime) -> ContextView {
+        let pct = c.used_percentage.clamp(0.0, 100.0);
+        let at = UNIX_EPOCH + Duration::from_secs(c.updated_at.max(0) as u64);
+        let age = now.duration_since(at).unwrap_or_default();
+        ContextView {
+            fraction: (pct / 100.0) as f32,
+            label: format!("{:.0}", pct.round()),
+            // By the number shown, so "60" is never green.
+            level: if pct.round() > 85.0 {
+                ContextLevel::High
+            } else if pct.round() >= 60.0 {
+                ContextLevel::Warn
+            } else {
+                ContextLevel::Ok
+            },
+            model: c.model.clone(),
+            used: format!("{} used", format_percentage(pct)),
+            tokens: format!("{} / {}", format_tokens(c.used_tokens), format_tokens(c.window_tokens)),
+            free: format_tokens(c.window_tokens.saturating_sub(c.used_tokens)),
+            updated: if age < Duration::from_secs(60) {
+                "just now".into()
+            } else {
+                format!("{} ago", format_countdown(age))
+            },
+        }
+    }
+}
+
+/// "950", "12.4K", "322.5K", "1M", "1.2M".
+pub fn format_tokens(n: u64) -> String {
+    fn short(v: f64, unit: &str) -> String {
+        let s = format!("{v:.1}");
+        format!("{}{unit}", s.strip_suffix(".0").unwrap_or(&s))
+    }
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => short(n as f64 / 1_000.0, "K"),
+        _ => short(n as f64 / 1_000_000.0, "M"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -188,14 +267,8 @@ pub struct CompactView {
     pub card_title: String,
     pub card_meters: Vec<MeterView>,
     pub card_line: Option<String>,
-    /// The pinned provider's sessions (at most [`CARD_SESSIONS`]), and how many more there are.
-    pub card_sessions: Vec<SessionView>,
-    pub card_more: usize,
     pub others: Vec<CardRow>,
 }
-
-/// Sessions listed in the pill's hover card.
-pub const CARD_SESSIONS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewModel {
@@ -393,7 +466,6 @@ pub fn sessions_for(p: &ProviderStatus, now: SystemTime, home: Option<&Path>) ->
             let n = seen.iter().filter(|t| **t == base).count();
             seen.push(base.clone());
             let title = if n > 0 { format!("{base} #{}", n + 1) } else { base };
-            let host = s.host.clone().unwrap_or_default();
             let folder = s.cwd.as_deref().map(|c| display_path(c, home));
             let detail = match (s.host.as_deref(), folder) {
                 (Some(h), Some(f)) => format!("{h} · {f}"),
@@ -405,7 +477,6 @@ pub fn sessions_for(p: &ProviderStatus, now: SystemTime, home: Option<&Path>) ->
                 pid: s.pid,
                 title,
                 detail,
-                host,
                 uptime: s
                     .started()
                     .map(|t| format_countdown(now.duration_since(t).unwrap_or_default()))
@@ -416,6 +487,11 @@ pub fn sessions_for(p: &ProviderStatus, now: SystemTime, home: Option<&Path>) ->
                     StopState::Failed(why) => SessionRowState::Failed(why.clone()),
                 },
                 has_folder: s.cwd.is_some(),
+                context: match &s.context {
+                    Some(c) => Some(ContextRing::Known(ContextView::of(c, now))),
+                    None if p.id == ProviderId::Claude => Some(ContextRing::Waiting),
+                    None => None,
+                },
             }
         })
         .collect()
@@ -614,8 +690,6 @@ impl ViewModel {
                     .map(|c| format!("{} / {} {}", c.used, c.limit, c.unit))
                     .or_else(|| r.setup.as_ref().map(|s| s.status.to_owned()))
                     .or_else(|| r.note.clone()),
-                card_sessions: r.sessions.iter().take(CARD_SESSIONS).cloned().collect(),
-                card_more: r.sessions.len().saturating_sub(CARD_SESSIONS),
                 others: rows
                     .iter()
                     .filter(|o| o.id != r.id)
@@ -641,8 +715,6 @@ impl ViewModel {
                 card_title: "No agents found".into(),
                 card_meters: Vec::new(),
                 card_line: None,
-                card_sessions: Vec::new(),
-                card_more: 0,
                 others: Vec::new(),
             },
         };
@@ -940,6 +1012,7 @@ mod tests {
                 cwd: Some(home.join("code/tg-monitor")),
                 host: Some("Windows Terminal".into()),
                 stop: StopState::Running,
+                context: None,
             },
             Session {
                 pid: 11,
@@ -947,6 +1020,7 @@ mod tests {
                 cwd: Some(PathBuf::from("/srv/tg-monitor")),
                 host: None,
                 stop: StopState::Stopping,
+                context: None,
             },
             Session {
                 pid: 12,
@@ -954,6 +1028,7 @@ mod tests {
                 cwd: None,
                 host: Some("VS Code".into()),
                 stop: StopState::Failed("No permission.".into()),
+                context: None,
             },
             Session {
                 pid: 13,
@@ -961,6 +1036,7 @@ mod tests {
                 cwd: Some(home.clone()),
                 host: None,
                 stop: StopState::Running,
+                context: None,
             },
         ];
         let v = sessions_for(&p, now, Some(&home));
@@ -982,22 +1058,56 @@ mod tests {
     }
 
     #[test]
-    fn pill_card_lists_the_pinned_providers_sessions() {
-        use crate::core::state::{Session, StopState};
-        let now = SystemTime::now();
-        let mut p = status(ProviderId::Claude, "Claude", 5, UsageState::NotChecked);
-        p.sessions = (1..=5)
-            .map(|pid| Session {
-                pid,
+    fn context_views() {
+        assert_eq!(format_tokens(950), "950");
+        assert_eq!(format_tokens(12_400), "12.4K");
+        assert_eq!(format_tokens(322_500), "322.5K");
+        assert_eq!(format_tokens(400_000), "400K");
+        assert_eq!(format_tokens(1_000_000), "1M");
+        let now = UNIX_EPOCH + Duration::from_secs(10_000);
+        let c = ContextUsage {
+            model: None,
+            used_percentage: 59.6,
+            used_tokens: 119_200,
+            window_tokens: 200_000,
+            updated_at: 10_000 - 300,
+        };
+        let v = ContextView::of(&c, now);
+        assert_eq!((v.label.as_str(), v.level), ("60", ContextLevel::Warn));
+        assert_eq!(v.free, "80.8K");
+        assert_eq!(v.updated, "5m ago");
+        let level = |p| {
+            ContextView::of(
+                &ContextUsage {
+                    used_percentage: p,
+                    ..c.clone()
+                },
+                now,
+            )
+            .level
+        };
+        assert_eq!(level(40.0), ContextLevel::Ok);
+        assert_eq!(level(85.0), ContextLevel::Warn);
+        assert_eq!(level(85.4), ContextLevel::Warn);
+        assert_eq!(level(85.6), ContextLevel::High);
+
+        // Only Claude reports context: its sessions get a ring, waiting until known.
+        let mk = |id| {
+            let mut p = status(id, "x", 1, UsageState::NotChecked);
+            p.sessions = vec![Session {
+                pid: 1,
                 start_time: 0,
                 cwd: None,
                 host: None,
                 stop: StopState::Running,
-            })
-            .collect();
-        let vm = ViewModel::build(&Snapshot::empty(vec![p]), &Settings::default(), now, 0);
-        assert_eq!(vm.rows[0].sessions.len(), 5);
-        assert_eq!(vm.compact.card_sessions.len(), CARD_SESSIONS);
-        assert_eq!(vm.compact.card_more, 2);
+                context: None,
+            }];
+            p
+        };
+        assert_eq!(
+            sessions_for(&mk(ProviderId::Claude), now, None)[0].context,
+            Some(ContextRing::Waiting)
+        );
+        assert_eq!(sessions_for(&mk(ProviderId::Kiro), now, None)[0].context, None);
     }
 }

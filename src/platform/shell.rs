@@ -650,6 +650,7 @@ impl Shell {
             .and_then(|s| Some((s.window.outer_position().ok()?, s.window.outer_size())));
         self.wstate.mode = mode;
         self.wstate.confirm = None;
+        self.wstate.context = None;
         self.settings.mode = mode;
         if let Some(s) = self.widget.as_mut() {
             s.controller.reset();
@@ -980,6 +981,15 @@ impl Shell {
                 }
                 self.redraw_widget(true);
             }
+            WidgetCommand::ToggleContext(pid) => {
+                self.wstate.context = if self.wstate.context == Some(pid) {
+                    None
+                } else {
+                    Some(pid)
+                };
+                self.redraw_widget(true);
+            }
+            WidgetCommand::Dismiss => {}
             WidgetCommand::OpenFolder(pid) => {
                 if let Some(cwd) = self.snapshot.session(pid).and_then(|(_, s)| s.cwd.clone()) {
                     system::open_path(&cwd);
@@ -1070,7 +1080,8 @@ impl Shell {
             | Hit::SessionFolder(_)
             | Hit::SessionStop(_)
             | Hit::SessionConfirm(_)
-            | Hit::SessionCancel => {}
+            | Hit::SessionCancel
+            | Hit::SessionContext(_) => {}
         }
     }
 
@@ -1389,7 +1400,13 @@ impl Shell {
             }
             Action::Click(hit) => match kind {
                 Kind::Widget => {
-                    if let Some(cmd) = widget_click(self.wstate.mode, hit) {
+                    let cmd = widget_click(self.wstate.mode, hit);
+                    // Any click but on a ring closes a pinned context card.
+                    if self.wstate.context.is_some() && !matches!(cmd, Some(WidgetCommand::ToggleContext(_))) {
+                        self.wstate.context = None;
+                        self.redraw_widget(true);
+                    }
+                    if let Some(cmd) = cmd {
                         self.widget_command(el, cmd);
                     }
                 }
@@ -1415,8 +1432,11 @@ impl Shell {
         match (kind, key) {
             (Kind::Menu, Key::Named(NamedKey::Escape)) => self.close_menu(),
             (Kind::Settings, Key::Named(NamedKey::Escape)) => self.close_settings(),
-            (Kind::Widget, Key::Named(NamedKey::Escape)) if self.wstate.confirm.is_some() => {
+            (Kind::Widget, Key::Named(NamedKey::Escape))
+                if self.wstate.confirm.is_some() || self.wstate.context.is_some() =>
+            {
                 self.wstate.confirm = None;
+                self.wstate.context = None;
                 self.redraw_widget(true);
             }
             (Kind::Widget, Key::Character(c)) if c.eq_ignore_ascii_case("m") => {

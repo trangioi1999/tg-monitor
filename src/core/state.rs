@@ -61,7 +61,7 @@ pub enum StopState {
 }
 
 /// One running session of an agent: the top-most process of its process tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Session {
     pub pid: u32,
     /// Seconds since the Unix epoch (0 when unknown). Identifies the process with `pid`.
@@ -71,6 +71,22 @@ pub struct Session {
     /// The terminal or editor it runs in ("Windows Terminal", "VS Code").
     pub host: Option<String>,
     pub stop: StopState,
+    /// How full its context window is, from Claude Code's status line (Claude only).
+    pub context: Option<ContextUsage>,
+}
+
+/// A session's context window, as Claude Code reported it after its last reply.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ContextUsage {
+    /// "Opus", when Claude Code sent it.
+    pub model: Option<String>,
+    /// 0–100, as Claude Code computes it (against the auto-compact window).
+    pub used_percentage: f64,
+    /// Tokens in the context now, and the model's window size.
+    pub used_tokens: u64,
+    pub window_tokens: u64,
+    /// Unix seconds of the reply it describes.
+    pub updated_at: i64,
 }
 
 impl Session {

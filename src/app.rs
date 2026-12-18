@@ -125,6 +125,10 @@ pub enum WidgetCommand {
     Stop(u32),
     CancelStop,
     OpenFolder(u32),
+    /// Pin or unpin a session's context card. Any other click closes it.
+    ToggleContext(u32),
+    /// A click on nothing in particular: closes a pinned context card.
+    Dismiss,
 }
 
 pub fn widget_click(mode: WindowMode, hit: Option<Hit>) -> Option<WidgetCommand> {
@@ -138,6 +142,8 @@ pub fn widget_click(mode: WindowMode, hit: Option<Hit>) -> Option<WidgetCommand>
         (Some(Hit::SessionConfirm(pid)), WindowMode::Expanded) => Some(WidgetCommand::Stop(pid)),
         (Some(Hit::SessionCancel), WindowMode::Expanded) => Some(WidgetCommand::CancelStop),
         (Some(Hit::SessionFolder(pid)), WindowMode::Expanded) => Some(WidgetCommand::OpenFolder(pid)),
+        (Some(Hit::SessionContext(pid)), WindowMode::Expanded) => Some(WidgetCommand::ToggleContext(pid)),
+        (Some(Hit::SessionRow(_)) | None, WindowMode::Expanded) => Some(WidgetCommand::Dismiss),
         (Some(Hit::Expand) | None, WindowMode::Compact) => Some(WidgetCommand::SetMode(WindowMode::Expanded)),
         _ => None,
     }
@@ -224,8 +230,8 @@ mod tests {
         );
         assert_eq!(
             widget_click(WindowMode::Expanded, None),
-            None,
-            "body click in expanded mode does nothing"
+            Some(WidgetCommand::Dismiss),
+            "body click in expanded mode only closes a pinned card"
         );
     }
 
@@ -297,9 +303,13 @@ mod tests {
             Some(WidgetCommand::OpenFolder(7))
         );
         assert_eq!(
+            widget_click(e, Some(Hit::SessionContext(7))),
+            Some(WidgetCommand::ToggleContext(7))
+        );
+        assert_eq!(
             widget_click(e, Some(Hit::SessionRow(7))),
-            None,
-            "the line itself does nothing"
+            Some(WidgetCommand::Dismiss),
+            "the line itself only closes a pinned card"
         );
     }
 }

@@ -47,6 +47,7 @@ fn demo_snapshot(now: SystemTime) -> Snapshot {
         cwd: Some(home.join("code").join(dir)),
         host: Some(host.into()),
         stop: StopState::Running,
+        context: None,
     };
     let mut snap = Snapshot {
         providers: vec![
@@ -140,6 +141,16 @@ fn demo_snapshot(now: SystemTime) -> Snapshot {
         session(18240, 125, "landing-page", "VS Code"),
         session(20512, 42, "tg-monitor", "Windows Terminal"),
     ];
+    // Context, as Claude Code's status line reports it after each reply.
+    let ctx = |model: &str, pct: f64, used: u64, window: u64, mins_ago: u64| ContextUsage {
+        model: Some(model.into()),
+        used_percentage: pct,
+        used_tokens: used,
+        window_tokens: window,
+        updated_at: ago(mins_ago) as i64,
+    };
+    snap.providers[0].sessions[0].context = Some(ctx("Sonnet", 34.0, 68_000, 200_000, 1));
+    snap.providers[0].sessions[1].context = Some(ctx("Opus", 81.0, 322_500, 400_000, 2));
     snap.providers[1].sessions = vec![session(9120, 72, "api-gateway", "PowerShell")];
     snap.providers[2].sessions = vec![session(7781, 15, "mobile-app", "Antigravity")];
     snap
@@ -279,6 +290,39 @@ fn main() {
             (render(&s, &mut text), 0.0, 0.0),
             (render(&l, &mut text), s.width + 24.0, 0.0),
         ],
+    });
+
+    // Context: the card of a hovered ring (dark, light), and a session that has
+    // not replied yet (dashed ring).
+    let mut ctx_snap = demo_snapshot(now);
+    ctx_snap.providers[0].activity.active_sessions = 3;
+    let mut fresh = ctx_snap.providers[0].sessions[1].clone();
+    fresh.pid = 23007;
+    fresh.cwd = fresh.cwd.map(|c| c.with_file_name("docs-site"));
+    fresh.host = Some("iTerm".into());
+    fresh.start_time += 41 * 60;
+    fresh.context = None;
+    ctx_snap.providers[0].sessions.push(fresh);
+    let vm_ctx = ViewModel::build(&ctx_snap, &settings, now, 0);
+    let mut hover = state(WindowMode::Expanded, Some(Hit::SessionContext(20512)), None);
+    hover.toggle_sessions(ProviderId::Claude);
+    let s = widget_with(&DARK, &hover, &vm_ctx, &text);
+    let l = widget_with(&LIGHT, &hover, &vm_ctx, &text);
+    shots.push(Shot {
+        name: "context",
+        light: false,
+        layers: vec![
+            (render(&s, &mut text), 0.0, 0.0),
+            (render(&l, &mut text), s.width + 24.0, 0.0),
+        ],
+    });
+    let mut waiting = state(WindowMode::Expanded, Some(Hit::SessionContext(23007)), None);
+    waiting.toggle_sessions(ProviderId::Claude);
+    let s = widget_with(&DARK, &waiting, &vm_ctx, &text);
+    shots.push(Shot {
+        name: "context-waiting",
+        light: false,
+        layers: vec![(render(&s, &mut text), 0.0, 0.0)],
     });
 
     // First run: before Claude and Kiro are connected.
