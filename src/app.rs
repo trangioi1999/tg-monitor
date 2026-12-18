@@ -117,6 +117,18 @@ pub enum WidgetCommand {
     Refresh,
     /// Run the setup action offered on this provider's row (Connect, Sign in, …).
     Setup(ProviderId),
+    /// Show or hide a provider's session list.
+    ToggleSessions(ProviderId),
+    /// Ask to stop a session (by PID): its line turns into a confirmation.
+    AskStop(u32),
+    /// The user confirmed: stop the session.
+    Stop(u32),
+    CancelStop,
+    OpenFolder(u32),
+    /// Pin or unpin a session's context card. Any other click closes it.
+    ToggleContext(u32),
+    /// A click on nothing in particular: closes a pinned context card.
+    Dismiss,
 }
 
 pub fn widget_click(mode: WindowMode, hit: Option<Hit>) -> Option<WidgetCommand> {
@@ -125,6 +137,13 @@ pub fn widget_click(mode: WindowMode, hit: Option<Hit>) -> Option<WidgetCommand>
         (Some(Hit::Refresh), _) => Some(WidgetCommand::Refresh),
         (Some(Hit::Minimize), WindowMode::Expanded) => Some(WidgetCommand::SetMode(WindowMode::Compact)),
         (Some(Hit::Setup(id)), _) => Some(WidgetCommand::Setup(id)),
+        (Some(Hit::Sessions(id)), WindowMode::Expanded) => Some(WidgetCommand::ToggleSessions(id)),
+        (Some(Hit::SessionStop(pid)), WindowMode::Expanded) => Some(WidgetCommand::AskStop(pid)),
+        (Some(Hit::SessionConfirm(pid)), WindowMode::Expanded) => Some(WidgetCommand::Stop(pid)),
+        (Some(Hit::SessionCancel), WindowMode::Expanded) => Some(WidgetCommand::CancelStop),
+        (Some(Hit::SessionFolder(pid)), WindowMode::Expanded) => Some(WidgetCommand::OpenFolder(pid)),
+        (Some(Hit::SessionContext(pid)), WindowMode::Expanded) => Some(WidgetCommand::ToggleContext(pid)),
+        (Some(Hit::SessionRow(_)) | None, WindowMode::Expanded) => Some(WidgetCommand::Dismiss),
         (Some(Hit::Expand) | None, WindowMode::Compact) => Some(WidgetCommand::SetMode(WindowMode::Expanded)),
         _ => None,
     }
@@ -211,8 +230,8 @@ mod tests {
         );
         assert_eq!(
             widget_click(WindowMode::Expanded, None),
-            None,
-            "body click in expanded mode does nothing"
+            Some(WidgetCommand::Dismiss),
+            "body click in expanded mode only closes a pinned card"
         );
     }
 
@@ -258,5 +277,39 @@ mod tests {
         assert_eq!(c.pointer_moved(x - 1.0, y, &exp), None);
         assert_eq!(c.pointer_left(), Some(Action::Redraw));
         assert_eq!(c.hover, None);
+    }
+
+    #[test]
+    fn session_clicks() {
+        let e = WindowMode::Expanded;
+        assert_eq!(
+            widget_click(e, Some(Hit::Sessions(ProviderId::Claude))),
+            Some(WidgetCommand::ToggleSessions(ProviderId::Claude))
+        );
+        assert_eq!(
+            widget_click(e, Some(Hit::SessionStop(7))),
+            Some(WidgetCommand::AskStop(7))
+        );
+        assert_eq!(
+            widget_click(e, Some(Hit::SessionConfirm(7))),
+            Some(WidgetCommand::Stop(7))
+        );
+        assert_eq!(
+            widget_click(e, Some(Hit::SessionCancel)),
+            Some(WidgetCommand::CancelStop)
+        );
+        assert_eq!(
+            widget_click(e, Some(Hit::SessionFolder(7))),
+            Some(WidgetCommand::OpenFolder(7))
+        );
+        assert_eq!(
+            widget_click(e, Some(Hit::SessionContext(7))),
+            Some(WidgetCommand::ToggleContext(7))
+        );
+        assert_eq!(
+            widget_click(e, Some(Hit::SessionRow(7))),
+            Some(WidgetCommand::Dismiss),
+            "the line itself only closes a pinned card"
+        );
     }
 }

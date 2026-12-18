@@ -5,8 +5,11 @@
 //! * Each scan refreshes only names, parents, and (once per process) the exe path.
 //! * Command lines are read **only for interpreter hosts** (node/bun/deno), and only
 //!   once per process. Then only the script path is kept (see `script_from_args`).
+//! * The working folder is read only for session processes, once per process.
 //! * Our own process gets memory/CPU refreshed for the footer.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -22,6 +25,8 @@ pub struct ProcessScanner {
     cores: f32,
     /// Interpreter PIDs whose command line has already been read.
     cmd_loaded: std::collections::HashSet<Pid>,
+    /// Working folders of session processes, by (PID, start time).
+    cwds: HashMap<(u32, u64), Option<PathBuf>>,
     /// Previous whole-machine (busy, total) CPU times.
     cpu_prev: Option<(u64, u64)>,
     pub last_scan: Duration,
@@ -37,6 +42,7 @@ impl ProcessScanner {
             self_pid,
             cores,
             cmd_loaded: Default::default(),
+            cwds: Default::default(),
             cpu_prev: None,
             last_scan: Duration::ZERO,
         })
@@ -102,11 +108,46 @@ impl ProcessScanner {
                     exe,
                     script,
                     bundle,
+                    start_time: p.start_time(),
                 }
             })
             .collect();
         self.last_scan = start.elapsed();
         ProcessTable::new(list)
+    }
+
+    /// The working folder of each session process. Read once per process: a
+    /// process's folder rarely changes, and reading it costs a system call per process.
+    pub fn working_dirs(&mut self, sessions: &[(u32, u64)]) -> HashMap<u32, PathBuf> {
+        self.cwds.retain(|key, _| sessions.contains(key));
+        let missing: Vec<Pid> = sessions
+            .iter()
+            .filter(|key| !self.cwds.contains_key(key))
+            .map(|(pid, _)| Pid::from_u32(*pid))
+            .collect();
+        if !missing.is_empty() {
+            self.sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&missing),
+                false,
+                ProcessRefreshKind::nothing().with_cwd(UpdateKind::OnlyIfNotSet),
+            );
+            for &(pid, start) in sessions {
+                if self.cwds.contains_key(&(pid, start)) {
+                    continue;
+                }
+                let cwd = self
+                    .sys
+                    .process(Pid::from_u32(pid))
+                    .and_then(|p| p.cwd())
+                    .filter(|c| !c.as_os_str().is_empty())
+                    .map(PathBuf::from);
+                self.cwds.insert((pid, start), cwd);
+            }
+        }
+        sessions
+            .iter()
+            .filter_map(|key| Some((key.0, self.cwds.get(key)?.clone()?)))
+            .collect()
     }
 
     /// The whole machine's CPU since the previous call, and its memory now.
@@ -145,6 +186,89 @@ impl ProcessScanner {
     }
 }
 
+/// The outcome of asking a session to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopRequest {
+    /// The process was asked to exit (Unix: SIGTERM) or was ended (Windows).
+    Sent,
+    /// The OS refused: the process belongs to another user or runs elevated.
+    Denied,
+    /// The process had already exited.
+    Gone,
+}
+
+/// Stops a session: the process `pid` and every process it started (`tree`).
+///
+/// `start_time` must match, so a PID the OS has since reused is never touched.
+/// On Windows the whole tree is ended at once (`taskkill /T /F`): console programs
+/// have no gentle "please exit" signal that works from outside their console.
+/// On Unix `force == false` sends SIGTERM to the session process only, so the agent
+/// can shut down its own helpers; `force == true` sends SIGKILL to the whole tree.
+pub fn stop_session(pid: u32, start_time: u64, tree: &[u32], force: bool) -> StopRequest {
+    let mut sys = match System::new() {
+        Ok(s) => s,
+        Err(_) => return StopRequest::Denied,
+    };
+    let target = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[target]), true, ProcessRefreshKind::nothing());
+    match sys.process(target) {
+        Some(p) if start_time == 0 || p.start_time() == start_time => {}
+        _ => return StopRequest::Gone,
+    }
+    platform_stop(&mut sys, target, tree, force)
+}
+
+#[cfg(windows)]
+fn platform_stop(_sys: &mut System, pid: Pid, _tree: &[u32], _force: bool) -> StopRequest {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let out = std::process::Command::new(system_root.join("System32").join("taskkill.exe"))
+        .args(["/PID", &pid.as_u32().to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => StopRequest::Sent,
+        Ok(o) => {
+            tracing::warn!("taskkill {pid} failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+            StopRequest::Denied
+        }
+        Err(e) => {
+            tracing::warn!("cannot run taskkill: {e}");
+            StopRequest::Denied
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn platform_stop(sys: &mut System, pid: Pid, tree: &[u32], force: bool) -> StopRequest {
+    use sysinfo::Signal;
+    if !force {
+        return match sys.process(pid).and_then(|p| p.kill_with(Signal::Term)) {
+            Some(true) => StopRequest::Sent,
+            _ => StopRequest::Denied,
+        };
+    }
+    let pids: Vec<Pid> = tree.iter().map(|p| Pid::from_u32(*p)).collect();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), false, ProcessRefreshKind::nothing());
+    let root_ok = sys
+        .process(pid)
+        .is_some_and(|p| p.kill_with(Signal::Kill) == Some(true));
+    for child in &pids {
+        if let Some(p) = sys.process(*child) {
+            let _ = p.kill_with(Signal::Kill);
+        }
+    }
+    if root_ok {
+        StopRequest::Sent
+    } else {
+        StopRequest::Denied
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +293,47 @@ mod tests {
         let second = s.machine_metrics();
         if let Some(cpu) = second.cpu_percent {
             assert!((0.0..=100.0).contains(&cpu));
+        }
+    }
+
+    #[test]
+    fn working_dir_of_this_process() {
+        let mut s = ScannerHarness::new();
+        let me = s.0.self_pid();
+        let table = s.0.scan();
+        let start = table.get(me).expect("self").start_time;
+        let dirs = s.0.working_dirs(&[(me, start)]);
+        let expected = std::env::current_dir().unwrap();
+        assert_eq!(
+            dirs.get(&me).map(|d| d.canonicalize().unwrap()),
+            Some(expected.canonicalize().unwrap())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_session_ends_a_child_and_ignores_a_reused_pid() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("sleep");
+        let pid = child.id();
+        let mut s = ScannerHarness::new();
+        let table = s.0.scan();
+        let start = table.get(pid).expect("child in table").start_time;
+        assert_eq!(
+            stop_session(pid, start + 1000, &[], false),
+            StopRequest::Gone,
+            "wrong start time"
+        );
+        assert_eq!(stop_session(pid, start, &[], false), StopRequest::Sent);
+        let status = child.wait().expect("wait");
+        assert!(!status.success());
+        assert_eq!(stop_session(pid, start, &[], false), StopRequest::Gone);
+    }
+
+    struct ScannerHarness(ProcessScanner);
+
+    impl ScannerHarness {
+        fn new() -> ScannerHarness {
+            ScannerHarness(ProcessScanner::new().expect("scanner"))
         }
     }
 }

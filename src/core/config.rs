@@ -96,6 +96,8 @@ pub struct Settings {
     pub pill_providers: Vec<String>,
     /// Keep usage history in SQLite (when built with the `history` feature).
     pub record_history: bool,
+    /// The offer to install this app on the computer was shown once (it stays in the tray menu).
+    pub install_offered: bool,
     pub claude: ProviderSettings,
     pub kiro: ProviderSettings,
     pub codex: ProviderSettings,
@@ -120,6 +122,7 @@ impl Default for Settings {
             primary_provider: "claude".into(),
             pill_providers: Vec::new(),
             record_history: true,
+            install_offered: false,
             claude: ProviderSettings::default(),
             kiro: ProviderSettings::default(),
             codex: ProviderSettings::default(),

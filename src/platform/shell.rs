@@ -26,6 +26,7 @@ use crate::app::{Action, Controller, WidgetCommand, widget_click};
 use crate::core::config::{SIZES, SavedPosition, Settings, WindowMode, size_index};
 use crate::core::scheduler::{SnapshotSink, Worker, WorkerCommand, initial_statuses};
 use crate::core::state::{ProviderId, SetupAction, SharedSnapshot, Snapshot, UsageState};
+use crate::platform::install::{self, Placement};
 use crate::storage::settings::SettingsStore;
 use crate::ui::menu::{self, MenuView};
 use crate::ui::renderer::{Renderer, pixel_size};
@@ -175,7 +176,16 @@ struct Shell {
     place_at: Option<PhysicalPosition<i32>>,
     /// Next time the widget is put back on top (see `window::keep_on_top`).
     top_check_at: Instant,
+    /// Where this copy runs from: offers to install it when it is not installed.
+    placement: Placement,
+    /// When to offer installing, once, a moment after the first start.
+    install_offer_at: Option<Instant>,
+    /// Started after this process has exited: the newly installed copy.
+    relaunch: Option<std::process::Command>,
 }
+
+/// How long after start the install offer waits, so the widget is on screen first.
+const INSTALL_OFFER_DELAY: Duration = Duration::from_millis(1500);
 
 /// The top-left of a window of `new` size that keeps the corner of `old_pos`/`old`
 /// nearest the monitor's edges where it was.
@@ -225,6 +235,17 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
     // The older AI Monitor build registered itself under another name.
     system::migrate_legacy_autostart();
     settings.launch_at_login = system::is_launch_at_login();
+    // The copy that was just installed: start with the computer from now on.
+    let just_installed = std::env::args().any(|a| a == install::INSTALLED_ARG);
+    if just_installed && bench_secs.is_none() {
+        settings.install_offered = true;
+        match system::set_launch_at_login(true) {
+            Ok(()) => settings.launch_at_login = true,
+            Err(e) => tracing::warn!("cannot turn on launch at login: {e}"),
+        }
+    }
+    let placement = install::current();
+    tracing::info!("placement: {placement:?}");
     // A new version unpacked to another folder: keep Claude usage connected to it.
     if bench_secs.is_none() {
         use crate::providers::claude::connect;
@@ -262,6 +283,8 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
     });
 
     let worker = Worker::spawn(settings.clone(), data_dir.clone(), ProxySink(proxy));
+    let settings_offered = settings.install_offered;
+    let starts_at_login = settings.launch_at_login;
     let now = Instant::now();
     let mut shell = Shell {
         store,
@@ -298,6 +321,12 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
         pill_home: None,
         place_at: None,
         top_check_at: now,
+        install_offer_at: (!settings_offered
+            && bench_secs.is_none()
+            && (placement.can_install() || (placement == Placement::Installed && !starts_at_login)))
+            .then(|| now + INSTALL_OFFER_DELAY),
+        placement,
+        relaunch: None,
         bench: bench_secs.map(|s| Bench {
             started: now,
             until: now + Duration::from_secs(s.max(1)),
@@ -317,6 +346,18 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
     }
     shell.save_now();
     drop(lock);
+    if let Some(mut cmd) = shell.relaunch.take() {
+        // The single-instance lock is released, so the installed copy can start.
+        if let Err(e) = cmd.spawn() {
+            tracing::error!("cannot start the installed copy: {e}");
+            system::alert(
+                "TG Monitor",
+                &format!(
+                    "TG Monitor was installed but could not be started: {e}\n\nStart it from the Start menu or Applications."
+                ),
+            );
+        }
+    }
     match result {
         Ok(()) => 0,
         Err(e) => {
@@ -347,6 +388,17 @@ fn level(on_top: bool) -> WindowLevel {
 }
 
 /// Moves `pos` so a window of `size` lies on the monitor, if it can.
+/// `scale`, or less so `height` logical px fit in `screen` physical px with room
+/// for a taskbar or Dock. Never below 60 % of `scale`.
+fn fit_scale(scale: f32, height: f32, screen: f32, device: f32) -> f32 {
+    let room = screen - 56.0 * device;
+    if height * scale <= room {
+        scale
+    } else {
+        (room / height).max(scale * 0.6)
+    }
+}
+
 fn clamp_to(monitor: Option<&MonitorHandle>, pos: PhysicalPosition<i32>, size: (u32, u32)) -> PhysicalPosition<i32> {
     let Some(m) = monitor else { return pos };
     let (mp, ms) = (m.position(), m.size());
@@ -411,7 +463,21 @@ impl Shell {
             .unwrap_or(1.0);
         match kind {
             Kind::Settings => device,
-            _ => device * self.settings.ui_scale,
+            Kind::Widget => {
+                let h = self.widget.as_ref().and_then(|s| s.scene.as_ref()).map(|s| s.height);
+                self.fit_widget(device * self.settings.ui_scale, h)
+            }
+            Kind::Menu => device * self.settings.ui_scale,
+        }
+    }
+
+    /// The widget's scale, made smaller when a panel that tall would not fit on its
+    /// screen (a Large size on a short display, with a session list open).
+    fn fit_widget(&self, scale: f32, scene_height: Option<f32>) -> f32 {
+        let monitor = self.widget.as_ref().and_then(|s| s.window.current_monitor());
+        match (monitor, scene_height) {
+            (Some(m), Some(h)) if h > 0.0 => fit_scale(scale, h, m.size().height as f32, m.scale_factor() as f32),
+            _ => scale,
         }
     }
 
@@ -537,7 +603,8 @@ impl Shell {
             }
             return;
         }
-        let scale = self.scale(Kind::Widget);
+        let base = s.window.scale_factor() as f32 * self.settings.ui_scale;
+        let scale = self.fit_widget(base, Some(scene.height));
         let window = &s.window;
         let mut pos = window.outer_position().unwrap_or_default();
         let monitor = window.current_monitor();
@@ -608,6 +675,8 @@ impl Shell {
             .as_ref()
             .and_then(|s| Some((s.window.outer_position().ok()?, s.window.outer_size())));
         self.wstate.mode = mode;
+        self.wstate.confirm = None;
+        self.wstate.context = None;
         self.settings.mode = mode;
         if let Some(s) = self.widget.as_mut() {
             s.controller.reset();
@@ -919,6 +988,39 @@ impl Shell {
             }
             WidgetCommand::Refresh => self.refresh_usage(),
             WidgetCommand::Setup(id) => self.run_setup(id),
+            WidgetCommand::ToggleSessions(id) => {
+                self.wstate.toggle_sessions(id);
+                self.redraw_widget(true);
+            }
+            WidgetCommand::AskStop(pid) => {
+                self.wstate.confirm = Some(pid);
+                self.redraw_widget(true);
+            }
+            WidgetCommand::CancelStop => {
+                self.wstate.confirm = None;
+                self.redraw_widget(true);
+            }
+            WidgetCommand::Stop(pid) => {
+                self.wstate.confirm = None;
+                if let Some(w) = &self.worker {
+                    w.send(WorkerCommand::StopSession(pid));
+                }
+                self.redraw_widget(true);
+            }
+            WidgetCommand::ToggleContext(pid) => {
+                self.wstate.context = if self.wstate.context == Some(pid) {
+                    None
+                } else {
+                    Some(pid)
+                };
+                self.redraw_widget(true);
+            }
+            WidgetCommand::Dismiss => {}
+            WidgetCommand::OpenFolder(pid) => {
+                if let Some(cwd) = self.snapshot.session(pid).and_then(|(_, s)| s.cwd.clone()) {
+                    system::open_path(&cwd);
+                }
+            }
         }
     }
 
@@ -995,7 +1097,17 @@ impl Shell {
                 self.refresh_agents();
                 self.settings_changed(true);
             }
-            Hit::Settings | Hit::Minimize | Hit::Expand | Hit::Setup(_) => {}
+            Hit::Settings
+            | Hit::Minimize
+            | Hit::Expand
+            | Hit::Setup(_)
+            | Hit::Sessions(_)
+            | Hit::SessionRow(_)
+            | Hit::SessionFolder(_)
+            | Hit::SessionStop(_)
+            | Hit::SessionConfirm(_)
+            | Hit::SessionCancel
+            | Hit::SessionContext(_) => {}
         }
     }
 
@@ -1027,9 +1139,62 @@ impl Shell {
             }
             MenuCommand::ClaudeSetup => self.toggle_claude_connection(),
             MenuCommand::OpenDataFolder => system::open_path(&self.data_dir),
+            MenuCommand::Install => self.offer_install(el),
             MenuCommand::Quit => {
                 self.save_now();
                 el.exit();
+            }
+        }
+    }
+
+    /// Asks to install this copy; on yes, installs it, quits, and starts the copy.
+    fn offer_install(&mut self, el: &ActiveEventLoop) {
+        self.install_offer_at = None;
+        if !self.settings.install_offered {
+            self.settings.install_offered = true;
+            self.schedule_save();
+        }
+        let (source, target) = match self.placement.clone() {
+            Placement::Portable { source, target } => (source, target),
+            Placement::Installed => {
+                // Installed by hand (dragged to Applications): only launch at login is missing.
+                if !self.settings.launch_at_login
+                    && system::confirm(
+                        "Start with your computer",
+                        "Start TG Monitor automatically when you sign in? You can change this later in Settings.",
+                        "Turn on",
+                    )
+                {
+                    self.toggle_launch_at_login();
+                }
+                return;
+            }
+            Placement::Unsupported => return,
+        };
+        let place = if cfg!(windows) {
+            "It is added to the Start menu and to Settings > Apps."
+        } else {
+            "It is added to Applications."
+        };
+        let question = format!(
+            "TG Monitor is running from a downloaded file, so it does not start again after a restart.\n\n\
+             Install it to {}? {place} It then starts when you sign in. Your settings are kept, and you can \
+             delete the downloaded file afterwards.",
+            install::target_folder(&target),
+        );
+        if !system::confirm("Install TG Monitor", &question, "Install") {
+            return;
+        }
+        match install::install(&source, &target) {
+            Ok(cmd) => {
+                tracing::info!("installed to {}", target.display());
+                self.relaunch = Some(cmd);
+                self.save_now();
+                el.exit();
+            }
+            Err(e) => {
+                tracing::warn!("install failed: {e}");
+                system::alert("Install TG Monitor", &format!("TG Monitor could not be installed: {e}"));
             }
         }
     }
@@ -1261,7 +1426,13 @@ impl Shell {
             }
             Action::Click(hit) => match kind {
                 Kind::Widget => {
-                    if let Some(cmd) = widget_click(self.wstate.mode, hit) {
+                    let cmd = widget_click(self.wstate.mode, hit);
+                    // Any click but on a ring closes a pinned context card.
+                    if self.wstate.context.is_some() && !matches!(cmd, Some(WidgetCommand::ToggleContext(_))) {
+                        self.wstate.context = None;
+                        self.redraw_widget(true);
+                    }
+                    if let Some(cmd) = cmd {
                         self.widget_command(el, cmd);
                     }
                 }
@@ -1287,6 +1458,13 @@ impl Shell {
         match (kind, key) {
             (Kind::Menu, Key::Named(NamedKey::Escape)) => self.close_menu(),
             (Kind::Settings, Key::Named(NamedKey::Escape)) => self.close_settings(),
+            (Kind::Widget, Key::Named(NamedKey::Escape))
+                if self.wstate.confirm.is_some() || self.wstate.context.is_some() =>
+            {
+                self.wstate.confirm = None;
+                self.wstate.context = None;
+                self.redraw_widget(true);
+            }
             (Kind::Widget, Key::Character(c)) if c.eq_ignore_ascii_case("m") => {
                 let primary = if cfg!(target_os = "macos") {
                     self.modifiers.super_key() || self.modifiers.control_key()
@@ -1468,7 +1646,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             return;
         }
         // On macOS, tray and hotkey must be created once the event loop runs.
-        let menu = AppMenu::new(&self.settings);
+        let menu = AppMenu::new(&self.settings, self.placement.can_install());
         self.tray = super::tray::build_tray(&menu.menu);
         self.tray_menu = Some(menu);
         self.hotkey = Hotkey::register();
@@ -1585,6 +1763,14 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.card_due = None;
             self.show_card();
         }
+        if self.install_offer_at.is_some_and(|t| now >= t) {
+            if self.menu_win.is_some() || self.settings_win.is_some() {
+                // Not over an open menu or Settings: ask a little later.
+                self.install_offer_at = Some(now + INSTALL_OFFER_DELAY);
+            } else {
+                self.offer_install(el);
+            }
+        }
         let refresh_wake = self.refresh_tick(now);
         self.bench_tick(el);
         // Not while the menu or Settings is open: they overlap the widget and
@@ -1607,6 +1793,7 @@ impl ApplicationHandler<UserEvent> for Shell {
         }
         at(self.save_at);
         at(self.card_due);
+        at(self.install_offer_at);
         at(refresh_wake);
         if let Some(w) = self.bench.as_ref().and_then(|b| b.walk.as_ref())
             && w.step < WALK_STEPS.len()
@@ -1637,6 +1824,17 @@ impl ApplicationHandler<UserEvent> for Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tall_panel_shrinks_to_fit_the_screen() {
+        // 1366×768 at 125 %, size Large: a 700 px panel does not fit at 1.5.
+        let s = fit_scale(1.5, 700.0, 768.0, 1.25);
+        assert!(s < 1.5 && 700.0 * s <= 768.0 - 70.0 + 0.01, "{s}");
+        // It fits: unchanged.
+        assert_eq!(fit_scale(1.0, 600.0, 1080.0, 1.0), 1.0);
+        // Never below 60 %.
+        assert_eq!(fit_scale(2.0, 5000.0, 1080.0, 1.0), 1.2);
+    }
 
     #[test]
     fn resizing_keeps_the_corner_nearest_the_screen_edges() {

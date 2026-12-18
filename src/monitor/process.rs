@@ -16,6 +16,9 @@ pub struct ProcessInfo {
     pub script: Option<String>,
     /// macOS: the enclosing `.app` bundle name (lower-case, e.g. `claude.app`).
     pub bundle: Option<String>,
+    /// Start time in seconds since the Unix epoch (0 when unknown). With the PID it
+    /// identifies the process, so a reused PID is never mistaken for it.
+    pub start_time: u64,
 }
 
 /// Interpreters whose script argument identifies the actual tool.
@@ -90,6 +93,7 @@ impl MatchRules {
 pub struct ProcessTable {
     pub processes: Vec<ProcessInfo>,
     parent_of: HashMap<u32, u32>,
+    index_of: HashMap<u32, usize>,
 }
 
 impl ProcessTable {
@@ -98,7 +102,12 @@ impl ProcessTable {
             .iter()
             .filter_map(|p| p.parent.map(|pp| (p.pid, pp)))
             .collect();
-        ProcessTable { processes, parent_of }
+        let index_of = processes.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
+        ProcessTable {
+            processes,
+            parent_of,
+            index_of,
+        }
     }
 
     /// Ancestors from the nearest to the farthest. Depth is bounded and cycles are cut.
@@ -120,12 +129,17 @@ impl ProcessTable {
         self.ancestors(pid).any(|a| a == ancestor)
     }
 
-    /// Counts sessions. Matching processes are grouped into trees, and only the
-    /// top-most matching process of each tree counts. A CLI that spawns helper
-    /// or child processes of itself therefore counts once, and separate terminals
-    /// count separately. Processes started by `exclude_root` (this app, e.g.
-    /// its own `kiro-cli /usage` query) are ignored.
+    /// Counts sessions. See [`ProcessTable::session_roots`].
     pub fn count_sessions<F: Fn(&ProcessInfo) -> bool>(&self, is_match: F, exclude_root: Option<u32>) -> u32 {
+        self.session_roots(is_match, exclude_root).len() as u32
+    }
+
+    /// The process of each session, sorted by PID. Matching processes are grouped
+    /// into trees, and only the top-most matching process of each tree is a session.
+    /// A CLI that spawns helper or child processes of itself therefore counts once,
+    /// and separate terminals count separately. Processes started by `exclude_root`
+    /// (this app, e.g. its own `kiro-cli /usage` query) are ignored.
+    pub fn session_roots<F: Fn(&ProcessInfo) -> bool>(&self, is_match: F, exclude_root: Option<u32>) -> Vec<u32> {
         let matched: HashSet<u32> = self
             .processes
             .iter()
@@ -140,8 +154,124 @@ impl ProcessTable {
                 matched.contains(&a) && !(pid < a && self.is_descendant_of(a, pid))
             })
         };
-        matched.iter().filter(|&&pid| is_root(pid)).count() as u32
+        let mut roots: Vec<u32> = matched.iter().copied().filter(|&pid| is_root(pid)).collect();
+        roots.sort_unstable();
+        roots
     }
+
+    pub fn get(&self, pid: u32) -> Option<&ProcessInfo> {
+        self.index_of.get(&pid).map(|&i| &self.processes[i])
+    }
+
+    /// Every process started by `pid`, at any depth.
+    pub fn descendants(&self, pid: u32) -> Vec<u32> {
+        self.processes
+            .iter()
+            .filter(|p| p.pid != pid && self.is_descendant_of(p.pid, pid))
+            .map(|p| p.pid)
+            .collect()
+    }
+
+    /// The app a session runs in: the nearest ancestor that is a known terminal or
+    /// editor ("Windows Terminal", "VS Code"), else the shell it was started from.
+    pub fn host_of(&self, pid: u32) -> Option<String> {
+        let mut shell = None;
+        for a in self.ancestors(pid) {
+            let Some(p) = self.get(a) else { break };
+            if let Some(name) = p
+                .bundle
+                .as_deref()
+                .and_then(host_of_bundle)
+                .or_else(|| host_of_name(&p.name))
+            {
+                return Some(name.to_owned());
+            }
+            if shell.is_none() {
+                shell = shell_name(&p.name);
+            }
+            if STOP_AT.contains(&p.name.as_str()) {
+                break;
+            }
+        }
+        shell.map(str::to_owned)
+    }
+}
+
+/// Session managers above which no host is looked for.
+const STOP_AT: &[&str] = &["explorer", "launchd", "systemd", "init", "services", "wininit"];
+
+/// Terminals and editors, by normalized executable name.
+fn host_of_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "windowsterminal" | "wt" | "openconsole" => "Windows Terminal",
+        "code" | "code - insiders" | "code-insiders" | "codium" => "VS Code",
+        "cursor" => "Cursor",
+        "windsurf" => "Windsurf",
+        "kiro" => "Kiro",
+        "antigravity" => "Antigravity",
+        "zed" => "Zed",
+        "idea" | "idea64" => "IntelliJ IDEA",
+        "pycharm" | "pycharm64" => "PyCharm",
+        "webstorm" | "webstorm64" => "WebStorm",
+        "goland" | "goland64" => "GoLand",
+        "rider" | "rider64" => "Rider",
+        "clion" | "clion64" => "CLion",
+        "phpstorm" | "phpstorm64" => "PhpStorm",
+        "rustrover" | "rustrover64" => "RustRover",
+        "studio" | "studio64" => "Android Studio",
+        "iterm2" => "iTerm",
+        "terminal" => "Terminal",
+        "warp" => "Warp",
+        "ghostty" => "Ghostty",
+        "wezterm-gui" | "wezterm" => "WezTerm",
+        "alacritty" => "Alacritty",
+        "kitty" => "kitty",
+        "hyper" => "Hyper",
+        "tabby" => "Tabby",
+        "conemu64" | "conemu" => "ConEmu",
+        "mintty" => "Git Bash",
+        "tmux" | "tmux: server" => "tmux",
+        _ => return None,
+    })
+}
+
+/// macOS apps, by bundle name (helpers run inside their app's bundle).
+fn host_of_bundle(bundle: &str) -> Option<&'static str> {
+    Some(match bundle {
+        "visual studio code.app" | "visual studio code - insiders.app" | "vscodium.app" => "VS Code",
+        "terminal.app" => "Terminal",
+        "iterm.app" => "iTerm",
+        "warp.app" => "Warp",
+        "ghostty.app" => "Ghostty",
+        "wezterm.app" => "WezTerm",
+        "alacritty.app" => "Alacritty",
+        "kitty.app" => "kitty",
+        "hyper.app" => "Hyper",
+        "tabby.app" => "Tabby",
+        "cursor.app" => "Cursor",
+        "windsurf.app" => "Windsurf",
+        "kiro.app" => "Kiro",
+        "antigravity.app" => "Antigravity",
+        "zed.app" => "Zed",
+        "intellij idea.app" | "intellij idea ce.app" => "IntelliJ IDEA",
+        "pycharm.app" | "pycharm ce.app" => "PyCharm",
+        "webstorm.app" => "WebStorm",
+        "goland.app" => "GoLand",
+        "android studio.app" => "Android Studio",
+        _ => return None,
+    })
+}
+
+fn shell_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "powershell" | "pwsh" => "PowerShell",
+        "cmd" => "Command Prompt",
+        "bash" => "bash",
+        "zsh" => "zsh",
+        "fish" => "fish",
+        "nu" => "Nushell",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -262,6 +392,47 @@ mod tests {
         let is_kiro = |p: &ProcessInfo| p.name.starts_with("kiro-cli");
         assert_eq!(table.count_sessions(is_kiro, Some(100)), 1);
         assert_eq!(table.count_sessions(is_kiro, None), 2);
+    }
+
+    #[test]
+    fn session_roots_and_descendants() {
+        let table = ProcessTable::new(vec![
+            p(1, 0, "wt"),
+            p(10, 1, "claude"),
+            p(11, 10, "claude"),
+            p(12, 11, "rg"),
+            p(20, 1, "claude"),
+        ]);
+        assert_eq!(table.session_roots(|p| RULES.matches(p, &[]), None), vec![10, 20]);
+        let mut d = table.descendants(10);
+        d.sort_unstable();
+        assert_eq!(d, vec![11, 12]);
+        assert!(table.descendants(20).is_empty());
+    }
+
+    #[test]
+    fn host_is_the_nearest_terminal_or_editor() {
+        let mac_code = ProcessInfo {
+            bundle: Some("visual studio code.app".into()),
+            ..p(3, 1, "Code Helper (Plugin)")
+        };
+        let table = ProcessTable::new(vec![
+            p(1, 0, "explorer"),
+            p(2, 1, "WindowsTerminal.exe"),
+            p(5, 2, "pwsh.exe"),
+            p(10, 5, "claude.exe"),
+            p(20, 1, "powershell.exe"),
+            p(21, 20, "claude.exe"),
+            mac_code,
+            p(30, 3, "zsh"),
+            p(31, 30, "claude"),
+            p(40, 99, "claude"),
+        ]);
+        assert_eq!(table.host_of(10).as_deref(), Some("Windows Terminal"));
+        // A console window started from Explorer: only the shell is known.
+        assert_eq!(table.host_of(21).as_deref(), Some("PowerShell"));
+        assert_eq!(table.host_of(31).as_deref(), Some("VS Code"));
+        assert_eq!(table.host_of(40), None);
     }
 
     #[test]

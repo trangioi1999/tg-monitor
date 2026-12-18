@@ -33,12 +33,24 @@ fn demo_snapshot(now: SystemTime) -> Snapshot {
         id,
         display_name: name,
         activity: Activity { active_sessions: n },
+        sessions: Vec::new(),
         usage,
         installed: true,
         setup: None,
         last_updated: Some(now),
     };
-    Snapshot {
+    let ago = |mins: u64| now.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() - mins * 60;
+    let home = tg_monitor::platform::home_dir().unwrap_or_default();
+    let session = |pid, mins, dir: &str, host: &str| Session {
+        pid,
+        start_time: ago(mins),
+        cwd: Some(home.join("code").join(dir)),
+        host: Some(host.into()),
+        stop: StopState::Running,
+        name: None,
+        context: None,
+    };
+    let mut snap = Snapshot {
         providers: vec![
             st(
                 ProviderId::Claude,
@@ -125,7 +137,25 @@ fn demo_snapshot(now: SystemTime) -> Snapshot {
         },
         taken_at: now,
         scan_duration: Duration::ZERO,
-    }
+    };
+    snap.providers[0].sessions = vec![
+        session(18240, 125, "landing-page", "VS Code"),
+        session(20512, 42, "tg-monitor", "Windows Terminal"),
+    ];
+    // Context, as Claude Code's status line reports it after each reply.
+    let ctx = |model: &str, pct: f64, used: u64, window: u64, mins_ago: u64| ContextUsage {
+        model: Some(model.into()),
+        used_percentage: pct,
+        used_tokens: used,
+        window_tokens: window,
+        updated_at: ago(mins_ago) as i64,
+    };
+    snap.providers[0].sessions[0].context = Some(ctx("Sonnet", 34.0, 68_000, 200_000, 1));
+    snap.providers[0].sessions[1].context = Some(ctx("Opus", 81.0, 322_500, 400_000, 2));
+    snap.providers[0].sessions[1].name = Some("Session list and context rings".into());
+    snap.providers[1].sessions = vec![session(9120, 72, "api-gateway", "PowerShell")];
+    snap.providers[2].sessions = vec![session(7781, 15, "mobile-app", "Antigravity")];
+    snap
 }
 
 fn backdrop(w: u32, h: u32, light: bool) -> Pixmap {
@@ -230,6 +260,71 @@ fn main() {
             (render(&pill, &mut text), dx, 0.0),
             (render(&card, &mut text), card.width + 24.0, 0.0),
         ],
+    });
+
+    // Sessions: Claude's list open, a line hovered; then asking before a stop,
+    // with a session that is stopping and one that could not be stopped.
+    let mut open = state(WindowMode::Expanded, Some(Hit::SessionRow(20512)), None);
+    open.toggle_sessions(ProviderId::Claude);
+    let s = widget_with(&DARK, &open, &vm, &text);
+    shots.push(Shot {
+        name: "sessions",
+        light: false,
+        layers: vec![(render(&s, &mut text), 0.0, 0.0)],
+    });
+    let mut states = demo_snapshot(now);
+    states.providers[0].activity.active_sessions = 3;
+    let extra = states.providers[0].sessions[1].clone();
+    states.providers[0].sessions.push(extra);
+    states.providers[0].sessions[2].pid = 30001;
+    states.providers[0].sessions[1].stop = StopState::Stopping;
+    states.providers[0].sessions[2].stop = StopState::Failed("No permission. Close it in its own window.".into());
+    let vm_states = ViewModel::build(&states, &settings, now, 0);
+    let mut confirm = state(WindowMode::Expanded, Some(Hit::SessionConfirm(18240)), None);
+    confirm.toggle_sessions(ProviderId::Claude);
+    confirm.confirm = Some(18240);
+    let s = widget_with(&DARK, &confirm, &vm_states, &text);
+    let l = widget_with(&LIGHT, &confirm, &vm_states, &text);
+    shots.push(Shot {
+        name: "sessions-stop",
+        light: false,
+        layers: vec![
+            (render(&s, &mut text), 0.0, 0.0),
+            (render(&l, &mut text), s.width + 24.0, 0.0),
+        ],
+    });
+
+    // Context: the card of a hovered ring (dark, light), and a session that has
+    // not replied yet (dashed ring).
+    let mut ctx_snap = demo_snapshot(now);
+    ctx_snap.providers[0].activity.active_sessions = 3;
+    let mut fresh = ctx_snap.providers[0].sessions[1].clone();
+    fresh.pid = 23007;
+    fresh.cwd = fresh.cwd.map(|c| c.with_file_name("docs-site"));
+    fresh.host = Some("iTerm".into());
+    fresh.start_time += 41 * 60;
+    fresh.context = None;
+    ctx_snap.providers[0].sessions.push(fresh);
+    let vm_ctx = ViewModel::build(&ctx_snap, &settings, now, 0);
+    let mut hover = state(WindowMode::Expanded, Some(Hit::SessionContext(20512)), None);
+    hover.toggle_sessions(ProviderId::Claude);
+    let s = widget_with(&DARK, &hover, &vm_ctx, &text);
+    let l = widget_with(&LIGHT, &hover, &vm_ctx, &text);
+    shots.push(Shot {
+        name: "context",
+        light: false,
+        layers: vec![
+            (render(&s, &mut text), 0.0, 0.0),
+            (render(&l, &mut text), s.width + 24.0, 0.0),
+        ],
+    });
+    let mut waiting = state(WindowMode::Expanded, Some(Hit::SessionContext(23007)), None);
+    waiting.toggle_sessions(ProviderId::Claude);
+    let s = widget_with(&DARK, &waiting, &vm_ctx, &text);
+    shots.push(Shot {
+        name: "context-waiting",
+        light: false,
+        layers: vec![(render(&s, &mut text), 0.0, 0.0)],
     });
 
     // First run: before Claude and Kiro are connected.

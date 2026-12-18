@@ -67,6 +67,9 @@ pub enum IconKind {
     Pill,
     EyeOff,
     ArrowUpRight,
+    ChevronRight,
+    Stop,
+    Alert,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -119,6 +122,8 @@ pub enum Item {
         fraction: f32,
         color: Rgba,
         track: Rgba,
+        /// The track is drawn dashed (nothing known yet).
+        dashed: bool,
     },
     Text {
         x: f32,
@@ -155,6 +160,18 @@ pub enum Hit {
     Expand,
     /// The setup button on a provider's row (Connect, Sign in, …).
     Setup(ProviderId),
+    /// "2 sessions running ›": shows or hides the provider's session list.
+    Sessions(ProviderId),
+    /// A session line (by PID). Hovering it shows its buttons.
+    SessionRow(u32),
+    SessionFolder(u32),
+    /// Asks to stop a session: the line turns into a confirmation.
+    SessionStop(u32),
+    /// The confirmation's "Stop session" (and a failed stop's "Retry").
+    SessionConfirm(u32),
+    SessionCancel,
+    /// A session's context ring: hover shows its card, a click keeps it open.
+    SessionContext(u32),
     // Shared by the gear menu and the Settings window
     Size(SizeIndex),
     ToggleTopmost,
@@ -390,6 +407,21 @@ impl<'a> Canvas<'a> {
             fraction,
             color,
             track,
+            dashed: false,
+        });
+    }
+
+    /// An empty ring with a dashed track: "no data yet".
+    pub fn dashed_ring(&mut self, cx: f32, cy: f32, r: f32, width: f32, color: Rgba) {
+        self.items.push(Item::Ring {
+            cx,
+            cy,
+            r,
+            width,
+            fraction: 0.0,
+            color,
+            track: color,
+            dashed: true,
         });
     }
 
@@ -416,6 +448,20 @@ impl<'a> Canvas<'a> {
                 dy: 2.0,
             });
         }
+        self.fill(rect, radius, pal.panel);
+        self.stroke(rect, radius, pal.border, 1.0);
+    }
+
+    /// A card floating over the panel: its own soft shadow, fill and border.
+    pub fn floating_card(&mut self, rect: Rect, radius: f32) {
+        let pal = self.pal;
+        self.items.push(Item::Shadow {
+            rect,
+            radius,
+            color: pal.shadow,
+            blur: 10.0,
+            dy: 3.0,
+        });
         self.fill(rect, radius, pal.panel);
         self.stroke(rect, radius, pal.border, 1.0);
     }

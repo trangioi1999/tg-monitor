@@ -61,11 +61,17 @@ fn line_icon(kind: IconKind) -> Option<(&'static str, f32)> {
             2.0,
         ),
         IconKind::ArrowUpRight => ("M7 17L17 7M8 7h9v9", 2.4),
+        IconKind::ChevronRight => ("M9 6l6 6-6 6", 2.4),
+        IconKind::Stop => (
+            "M7.5 6h9A1.5 1.5 0 0 1 18 7.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 16.5v-9A1.5 1.5 0 0 1 7.5 6z",
+            2.2,
+        ),
+        IconKind::Alert => ("M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18zM12 7.5v5.5M12 16.5v.01", 2.2),
         _ => return None,
     })
 }
 
-const LINE_ICONS: [IconKind; 12] = [
+const LINE_ICONS: [IconKind; 15] = [
     IconKind::Gear,
     IconKind::Minus,
     IconKind::ChevronDown,
@@ -78,6 +84,9 @@ const LINE_ICONS: [IconKind; 12] = [
     IconKind::Pill,
     IconKind::EyeOff,
     IconKind::ArrowUpRight,
+    IconKind::ChevronRight,
+    IconKind::Stop,
+    IconKind::Alert,
 ];
 
 fn parsed(kind: IconKind) -> Option<&'static Path> {

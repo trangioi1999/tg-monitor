@@ -3,6 +3,7 @@
 //! * `system`: data directory, own memory footprint, launch at login.
 //! * `process`: where CLIs are installed, and how to launch them without a console.
 //! * `window` (Windows/macOS): the native presenter and window tweaks winit lacks.
+//! * `install`: copying a downloaded app to its usual place.
 //! * `shell` (Windows/macOS): the winit event loop, tray/menu bar, and hotkey, shared by both.
 
 #[cfg(windows)]
@@ -20,6 +21,7 @@ mod fallback;
 #[cfg(not(any(windows, target_os = "macos")))]
 pub use self::fallback::{process, system};
 
+pub mod install;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod shell;
 #[cfg(any(windows, target_os = "macos"))]
