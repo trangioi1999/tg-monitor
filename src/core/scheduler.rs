@@ -11,13 +11,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use super::config::Settings;
-use super::state::{Activity, ProviderStatus, SharedSnapshot, Snapshot, UsageState};
-use crate::monitor::scanner::ProcessScanner;
+use super::state::{Activity, ProviderStatus, Session, SharedSnapshot, Snapshot, StopState, UsageState};
+use crate::monitor::process::ProcessTable;
+use crate::monitor::scanner::{ProcessScanner, StopRequest, stop_session};
 use crate::providers::{Provider, UsageContext, registry};
 use crate::storage::history::History;
 
 pub enum WorkerCommand {
     RefreshNow,
+    /// Stop the session whose process is this PID. Anything else is ignored.
+    StopSession(u32),
     UpdateSettings(Box<Settings>),
     Shutdown,
 }
@@ -77,6 +80,7 @@ pub fn initial_statuses(_settings: &Settings) -> Vec<ProviderStatus> {
             id: d.id,
             display_name: d.display_name,
             activity: Activity::default(),
+            sessions: Vec::new(),
             usage: UsageState::NotChecked,
             installed: false,
             setup: None,
@@ -96,10 +100,32 @@ struct Monitor {
     machine: super::state::MachineMetrics,
     next_scan: Instant,
     next_install_check: Instant,
+    /// Sessions the user asked to stop, by PID.
+    stops: std::collections::HashMap<u32, PendingStop>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingStop {
+    start_time: u64,
+    asked: Instant,
+    /// Unix: SIGKILL was sent after SIGTERM was not enough.
+    forced: bool,
+    failed: Option<(String, Instant)>,
 }
 
 /// How often to look for newly installed or removed tools.
 const INSTALL_CHECK: Duration = Duration::from_secs(60);
+/// How often to scan while a session is stopping.
+const STOP_POLL: Duration = Duration::from_millis(400);
+/// Unix: how long a session gets to exit after SIGTERM before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+/// After this, a session that is still running is reported as not stopped.
+const STOP_GIVE_UP: Duration = Duration::from_secs(10);
+/// How long a "could not stop" message stays on the row.
+const STOP_FAILED_SHOWN: Duration = Duration::from_secs(20);
+
+const STOP_DENIED: &str = "No permission. Close it in its own window.";
+const STOP_TIMED_OUT: &str = "It did not exit. Close it in its own window.";
 
 impl Monitor {
     fn new(settings: Settings, data_dir: PathBuf) -> Monitor {
@@ -115,6 +141,7 @@ impl Monitor {
                 id: p.descriptor().id,
                 display_name: p.descriptor().display_name,
                 activity: Activity::default(),
+                sessions: Vec::new(),
                 usage: UsageState::NotChecked,
                 installed: false,
                 setup: None,
@@ -132,6 +159,7 @@ impl Monitor {
             machine: Default::default(),
             next_scan: Instant::now(),
             next_install_check: Instant::now(),
+            stops: Default::default(),
         }
     }
 
@@ -147,13 +175,102 @@ impl Monitor {
         let Some(scanner) = self.scanner.as_mut() else { return };
         let table = scanner.scan();
         let me = scanner.self_pid();
-        for (provider, status) in self.providers.iter().zip(self.statuses.iter_mut()) {
-            let d = provider.descriptor();
-            let extra = &self.settings.provider(d.id).extra_process_names;
-            status.activity.active_sessions = table.count_sessions(|p| d.rules.matches(p, extra), Some(me));
-        }
+        let roots: Vec<Vec<u32>> = self
+            .providers
+            .iter()
+            .map(|provider| {
+                let d = provider.descriptor();
+                let extra = &self.settings.provider(d.id).extra_process_names;
+                table.session_roots(|p| d.rules.matches(p, extra), Some(me))
+            })
+            .collect();
+        let keys: Vec<(u32, u64)> = roots
+            .iter()
+            .flatten()
+            .filter_map(|pid| table.get(*pid).map(|p| (p.pid, p.start_time)))
+            .collect();
+        let dirs = scanner.working_dirs(&keys);
         self.metrics = scanner.self_metrics();
         self.machine = scanner.machine_metrics();
+        self.update_stops(&table);
+        for (status, roots) in self.statuses.iter_mut().zip(roots) {
+            let mut sessions: Vec<Session> = roots
+                .iter()
+                .filter_map(|pid| table.get(*pid))
+                .map(|p| Session {
+                    pid: p.pid,
+                    start_time: p.start_time,
+                    cwd: dirs.get(&p.pid).cloned(),
+                    host: table.host_of(p.pid),
+                    stop: stop_state(&self.stops, p.pid),
+                })
+                .collect();
+            sessions.sort_by_key(|s| (s.start_time, s.pid));
+            status.activity.active_sessions = sessions.len() as u32;
+            status.sessions = sessions;
+        }
+    }
+
+    /// Drops stops whose process has exited, escalates (Unix) or gives up on
+    /// those that take too long, and forgets old failures.
+    fn update_stops(&mut self, table: &ProcessTable) {
+        let now = Instant::now();
+        self.stops.retain(|pid, stop| {
+            let alive = table.get(*pid).is_some_and(|p| p.start_time == stop.start_time);
+            match &stop.failed {
+                _ if !alive => false,
+                Some((_, at)) => now.duration_since(*at) < STOP_FAILED_SHOWN,
+                None => true,
+            }
+        });
+        for (pid, stop) in self.stops.iter_mut().filter(|(_, s)| s.failed.is_none()) {
+            let waited = now.duration_since(stop.asked);
+            if cfg!(unix) && !stop.forced && waited >= STOP_GRACE {
+                stop.forced = true;
+                if stop_session(*pid, stop.start_time, &table.descendants(*pid), true) == StopRequest::Denied {
+                    stop.failed = Some((STOP_DENIED.into(), now));
+                }
+            } else if waited >= STOP_GIVE_UP {
+                stop.failed = Some((STOP_TIMED_OUT.into(), now));
+            }
+        }
+    }
+
+    /// Stops a session the user chose. Only a PID that is a session right now is
+    /// accepted, so this can never end an unrelated process.
+    fn request_stop(&mut self, pid: u32) {
+        let Some(session) = self.statuses.iter().flat_map(|s| &s.sessions).find(|s| s.pid == pid) else {
+            return;
+        };
+        if self.stops.get(&pid).is_some_and(|s| s.failed.is_none()) {
+            return;
+        }
+        let start_time = session.start_time;
+        tracing::info!("stopping session {pid}");
+        let failed = match stop_session(pid, start_time, &[], false) {
+            StopRequest::Sent | StopRequest::Gone => None,
+            StopRequest::Denied => Some((STOP_DENIED.to_owned(), Instant::now())),
+        };
+        self.stops.insert(
+            pid,
+            PendingStop {
+                start_time,
+                asked: Instant::now(),
+                forced: false,
+                failed,
+            },
+        );
+        let state = stop_state(&self.stops, pid);
+        for s in self.statuses.iter_mut().flat_map(|s| s.sessions.iter_mut()) {
+            if s.pid == pid {
+                s.stop = state.clone();
+            }
+        }
+        self.next_scan = Instant::now() + STOP_POLL;
+    }
+
+    fn stopping(&self) -> bool {
+        self.stops.values().any(|s| s.failed.is_none())
     }
 
     fn poll_usage(&mut self) {
@@ -200,6 +317,16 @@ impl Monitor {
     }
 }
 
+fn stop_state(stops: &std::collections::HashMap<u32, PendingStop>, pid: u32) -> StopState {
+    match stops.get(&pid) {
+        None => StopState::Running,
+        Some(PendingStop {
+            failed: Some((why, _)), ..
+        }) => StopState::Failed(why.clone()),
+        Some(_) => StopState::Stopping,
+    }
+}
+
 fn minute_of(t: SystemTime) -> u64 {
     t.duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs() / 60)
@@ -218,6 +345,15 @@ fn run<S: SnapshotSink>(settings: Settings, data_dir: PathBuf, sink: S, rx: Rece
         if now >= m.next_scan {
             m.scan();
             m.next_scan = now + Duration::from_secs(m.settings.process_scan_secs);
+        }
+        if !m.stops.is_empty() {
+            // Follow a stop closely, and clear a failure message when it expires.
+            let poll = if m.stopping() {
+                STOP_POLL
+            } else {
+                Duration::from_secs(1)
+            };
+            m.next_scan = m.next_scan.min(now + poll);
         }
         m.poll_usage();
 
@@ -247,6 +383,7 @@ fn run<S: SnapshotSink>(settings: Settings, data_dir: PathBuf, sink: S, rx: Rece
                 m.next_scan = Instant::now();
                 m.next_install_check = Instant::now();
             }
+            Ok(WorkerCommand::StopSession(pid)) => m.request_stop(pid),
             Ok(WorkerCommand::UpdateSettings(s)) => {
                 if s.record_history && !m.history.is_enabled() {
                     m.history = History::open(&m.data_dir.join("history.db"));
@@ -263,7 +400,8 @@ fn run<S: SnapshotSink>(settings: Settings, data_dir: PathBuf, sink: S, rx: Rece
     m.providers.iter_mut().for_each(|p| p.shutdown());
 }
 
-/// One process scan, as JSON: sessions per provider and the matched processes
+/// One process scan, as JSON: sessions per provider (each with the terminal or
+/// editor it runs in) and the matched processes
 /// (pid, parent, name, executable path, script path). Used by `tg-monitor --scan`
 /// to check detection rules on a machine. Command-line arguments are not included.
 pub fn scan_report(settings: &Settings) -> serde_json::Value {
@@ -282,10 +420,16 @@ pub fn scan_report(settings: &Settings) -> serde_json::Value {
             .filter(|p| d.rules.matches(p, extra))
             .map(|p| serde_json::json!({ "pid": p.pid, "parent": p.parent, "name": p.name, "exe": p.exe, "script": p.script }))
             .collect();
+        let roots = table.session_roots(|p| d.rules.matches(p, extra), Some(me));
+        let sessions: Vec<serde_json::Value> = roots
+            .iter()
+            .map(|pid| serde_json::json!({ "pid": pid, "host": table.host_of(*pid) }))
+            .collect();
         out.insert(
             d.id.key().to_owned(),
             serde_json::json!({
-                "sessions": table.count_sessions(|p| d.rules.matches(p, extra), Some(me)),
+                "sessions": roots.len(),
+                "session_processes": sessions,
                 "matched_processes": matched,
             }),
         );

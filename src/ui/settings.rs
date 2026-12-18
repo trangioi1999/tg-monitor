@@ -655,6 +655,7 @@ mod tests {
             id,
             display_name: name,
             activity: Activity { active_sessions: 0 },
+            sessions: Vec::new(),
             usage,
             installed,
             setup,

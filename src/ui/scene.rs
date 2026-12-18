@@ -67,6 +67,9 @@ pub enum IconKind {
     Pill,
     EyeOff,
     ArrowUpRight,
+    ChevronRight,
+    Stop,
+    Alert,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +158,16 @@ pub enum Hit {
     Expand,
     /// The setup button on a provider's row (Connect, Sign in, …).
     Setup(ProviderId),
+    /// "2 sessions running ›": shows or hides the provider's session list.
+    Sessions(ProviderId),
+    /// A session line (by PID). Hovering it shows its buttons.
+    SessionRow(u32),
+    SessionFolder(u32),
+    /// Asks to stop a session: the line turns into a confirmation.
+    SessionStop(u32),
+    /// The confirmation's "Stop session" (and a failed stop's "Retry").
+    SessionConfirm(u32),
+    SessionCancel,
     // Shared by the gear menu and the Settings window
     Size(SizeIndex),
     ToggleTopmost,

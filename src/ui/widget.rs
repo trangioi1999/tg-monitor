@@ -2,9 +2,10 @@
 //! compact pill with its hover card.
 
 use super::scene::{Align, Canvas, Hit, IconKind, Measure, Rect, Scene, Weight, shadow_margin};
-use super::theme::{CARD_WIDTH, EXPANDED_WIDTH, PILL_HEIGHT, Palette, RADIUS};
-use super::view::{FooterView, MeterView, PillPin, RowStatus, RowView, ViewModel};
+use super::theme::{CARD_WIDTH, EXPANDED_WIDTH, PILL_HEIGHT, Palette, RADIUS, Rgba};
+use super::view::{FooterView, MeterView, PillPin, RowStatus, RowView, SessionRowState, SessionView, ViewModel};
 use crate::core::config::WindowMode;
+use crate::core::state::ProviderId;
 
 /// Where the pill's hover card opens: below the pill, or above it near the screen bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +22,10 @@ pub struct WidgetState {
     pub card: Option<CardSide>,
     /// A usage refresh is running: the header's refresh button is dimmed.
     pub refreshing: bool,
+    /// Providers whose session list is open, one bit per `ProviderId::ALL` index.
+    pub open_sessions: u8,
+    /// The session (PID) whose line asks "Stop …?".
+    pub confirm: Option<u32>,
 }
 
 impl WidgetState {
@@ -30,9 +35,28 @@ impl WidgetState {
             hover: None,
             card: None,
             refreshing: false,
+            open_sessions: 0,
+            confirm: None,
         }
     }
+
+    fn bit(id: ProviderId) -> u8 {
+        1 << ProviderId::ALL.iter().position(|p| *p == id).unwrap_or(0)
+    }
+
+    pub fn sessions_open(&self, id: ProviderId) -> bool {
+        self.open_sessions & Self::bit(id) != 0
+    }
+
+    /// Opens or closes a provider's session list. Closing it drops a pending confirmation.
+    pub fn toggle_sessions(&mut self, id: ProviderId) {
+        self.open_sessions ^= Self::bit(id);
+        self.confirm = None;
+    }
 }
+
+/// The "Stop session" button: white on red in both themes (4.8:1).
+const DANGER: Rgba = Rgba::rgb(220, 38, 38);
 
 pub fn build(vm: &ViewModel, st: &WidgetState, pal: &Palette, m: &dyn Measure) -> Scene {
     match st.mode {
@@ -156,7 +180,7 @@ fn status_line(c: &mut Canvas, x: f32, baseline: f32, size: f32, text: &str, act
     );
 }
 
-fn row(c: &mut Canvas, r: &RowView, x0: f32, y: f32, w: f32) -> f32 {
+fn row(c: &mut Canvas, r: &RowView, st: &WidgetState, x0: f32, y: f32, w: f32) -> f32 {
     let pal = c.pal;
     let brand = pal.brand(r.id);
     let ct = y + 12.0;
@@ -216,9 +240,33 @@ fn row(c: &mut Canvas, r: &RowView, x0: f32, y: f32, w: f32) -> f32 {
         (None, RowStatus::Running(n)) => (sessions_running(*n), true),
         (None, RowStatus::Idle) => ("Idle".to_owned(), false),
     };
-    status_line(c, tx, ct + 32.0, 11.5, &status, active, name_right - tx);
+    let listable = r.setup.is_none() && active && !r.sessions.is_empty();
+    if listable {
+        // "2 sessions running ›" opens the session list.
+        let open = st.sessions_open(r.id);
+        let hit = Hit::Sessions(r.id);
+        let max_w = name_right - tx - 16.0;
+        let text_w = (11.0 + c.width(&status, 11.5, Weight::Regular)).min(max_w);
+        let area = Rect::new(tx - 4.0, ct + 20.0, text_w + 4.0 + 16.0 + 4.0, 18.0);
+        if c.hovered(hit) {
+            c.fill(area, 6.0, pal.hover);
+        }
+        status_line(c, tx, ct + 32.0, 11.5, &status, active, max_w);
+        let chevron = if open {
+            IconKind::ChevronDown
+        } else {
+            IconKind::ChevronRight
+        };
+        c.icon(chevron, Rect::new(tx + text_w + 3.0, ct + 23.0, 11.0, 11.0), pal.green);
+        c.hit(area, hit);
+    } else {
+        status_line(c, tx, ct + 32.0, 11.5, &status, active, name_right - tx);
+    }
 
     let mut yy = ct + if r.ring.is_some() { 44.0 } else { 36.0 };
+    if listable && st.sessions_open(r.id) {
+        yy = session_list(c, &r.sessions, st, tx - 6.0, right, yy + 8.0) + 2.0;
+    }
     if !r.meters.is_empty() {
         yy = meter_grid(c, &r.meters, brand.accent, tx, right, yy + 10.0);
     }
@@ -270,6 +318,213 @@ fn row(c: &mut Canvas, r: &RowView, x0: f32, y: f32, w: f32) -> f32 {
         yy = paragraph(c, note, 11.0, pal.faint, tx, right - tx, yy + 6.0, 16.0);
     }
     yy + 12.0
+}
+
+/// A red button with white text, `right` its right edge.
+fn danger_button(c: &mut Canvas, right: f32, y: f32, label: &str, hit: Hit) -> Rect {
+    let w = c.width(label, 11.5, Weight::Semibold) + 20.0;
+    let r = Rect::new(right - w, y, w, 26.0);
+    c.fill(r, 7.0, DANGER);
+    if c.hovered(hit) {
+        c.fill(r, 7.0, Rgba(0, 0, 0, 40));
+    }
+    c.text(
+        r.x + 10.0,
+        y + 17.0,
+        11.5,
+        Weight::Semibold,
+        Rgba::rgb(255, 255, 255),
+        label.to_owned(),
+        Align::Left,
+    );
+    c.hit(r, hit);
+    r
+}
+
+/// An outlined button, `right` its right edge.
+fn plain_button(c: &mut Canvas, right: f32, y: f32, label: &str, hit: Hit) -> Rect {
+    let pal = c.pal;
+    let w = c.width(label, 11.5, Weight::Regular) + 20.0;
+    let r = Rect::new(right - w, y, w, 26.0);
+    c.stroke(r, 7.0, pal.border, 1.0);
+    if c.hovered(hit) {
+        c.fill(r, 7.0, pal.hover);
+    }
+    c.text(
+        r.x + 10.0,
+        y + 17.0,
+        11.5,
+        Weight::Regular,
+        pal.text,
+        label.to_owned(),
+        Align::Left,
+    );
+    c.hit(r, hit);
+    r
+}
+
+/// One session line. Returns its height.
+fn session_line(c: &mut Canvas, s: &SessionView, st: &WidgetState, x: f32, right: f32, y: f32) -> f32 {
+    let pal = c.pal;
+    let w = right - x;
+    if st.confirm == Some(s.pid) && s.state == SessionRowState::Running {
+        // "Stop tg-monitor?" with Cancel / Stop session.
+        let tx = x + 8.0;
+        let text_w = w - 16.0;
+        let mut items = Canvas::new(pal, c.m, c.hover);
+        items.text_fit(
+            tx,
+            y + 18.0,
+            12.0,
+            Weight::Semibold,
+            pal.text,
+            format!("Stop {}?", s.title),
+            text_w,
+        );
+        let mut yy = paragraph(
+            &mut items,
+            "The agent stops right away. Unfinished work in this session is lost.",
+            11.0,
+            pal.sub,
+            tx,
+            text_w,
+            y + 23.0,
+            15.0,
+        );
+        yy += 6.0;
+        let stop = danger_button(&mut items, right - 8.0, yy, "Stop session", Hit::SessionConfirm(s.pid));
+        plain_button(&mut items, stop.x - 6.0, yy, "Cancel", Hit::SessionCancel);
+        let h = yy + 26.0 + 8.0 - y;
+        let card = Rect::new(x, y, w, h);
+        c.fill(card, 7.0, DANGER.with_alpha(if pal.dark { 38 } else { 18 }));
+        c.stroke(card, 7.0, DANGER.with_alpha(if pal.dark { 110 } else { 70 }), 1.0);
+        c.items.append(&mut items.items);
+        c.hits.append(&mut items.hits);
+        return h;
+    }
+    match &s.state {
+        SessionRowState::Stopping => {
+            c.icon(IconKind::Refresh, Rect::new(x + 8.0, y + 11.0, 12.0, 12.0), pal.sub);
+            c.text_fit(
+                x + 26.0,
+                y + 21.0,
+                11.5,
+                Weight::Regular,
+                pal.sub,
+                format!("Stopping {}…", s.title),
+                w - 34.0,
+            );
+            34.0
+        }
+        SessionRowState::Failed(why) => {
+            c.icon(IconKind::Alert, Rect::new(x + 8.0, y + 9.0, 14.0, 14.0), pal.amber);
+            let retry = plain_button(c, right - 6.0, y + 6.0, "Retry", Hit::SessionConfirm(s.pid));
+            let tx = x + 30.0;
+            let text_w = retry.x - 8.0 - tx;
+            c.text_fit(
+                tx,
+                y + 19.0,
+                12.0,
+                Weight::Semibold,
+                pal.text,
+                format!("Couldn't stop {}", s.title),
+                text_w,
+            );
+            let bottom = paragraph(c, why, 11.0, pal.sub, tx, text_w, y + 23.0, 15.0);
+            (bottom + 7.0 - y).max(40.0)
+        }
+        SessionRowState::Running => {
+            let h = 38.0;
+            let row_hits = [
+                Hit::SessionRow(s.pid),
+                Hit::SessionFolder(s.pid),
+                Hit::SessionStop(s.pid),
+            ];
+            let hovered = c.hover.is_some_and(|h| row_hits.contains(&h));
+            if hovered {
+                c.fill(Rect::new(x + 2.0, y + 2.0, w - 4.0, h - 4.0), 6.0, pal.hover);
+            }
+            // Buttons first: hit testing takes the first match, so they win over the line.
+            let mut text_right = right - 8.0;
+            let stop = Rect::new(right - 6.0 - 26.0, y + 6.0, 26.0, 26.0);
+            let folder = Rect::new(stop.x - 2.0 - 26.0, stop.y, 26.0, 26.0);
+            if hovered {
+                let stop_hover = c.hovered(Hit::SessionStop(s.pid));
+                if stop_hover {
+                    c.fill(stop, 6.0, DANGER.with_alpha(50));
+                }
+                let stop_color = if stop_hover { DANGER } else { pal.gear };
+                c.icon(
+                    IconKind::Stop,
+                    Rect::new(stop.x + 6.0, stop.y + 6.0, 14.0, 14.0),
+                    stop_color,
+                );
+                if s.has_folder {
+                    if c.hovered(Hit::SessionFolder(s.pid)) {
+                        c.fill(folder, 6.0, pal.hover);
+                    }
+                    c.icon(
+                        IconKind::Folder,
+                        Rect::new(folder.x + 6.0, folder.y + 6.0, 14.0, 14.0),
+                        pal.gear,
+                    );
+                }
+                text_right = if s.has_folder { folder.x - 4.0 } else { stop.x - 4.0 };
+            }
+            c.hit(stop, Hit::SessionStop(s.pid));
+            if s.has_folder {
+                c.hit(folder, Hit::SessionFolder(s.pid));
+            }
+            c.hit(Rect::new(x, y, w, h), Hit::SessionRow(s.pid));
+            let tx = x + 8.0;
+            let uptime_w = c.width(&s.uptime, 11.0, Weight::Regular);
+            c.text(
+                text_right,
+                y + 16.0,
+                11.0,
+                Weight::Regular,
+                pal.faint,
+                s.uptime.clone(),
+                Align::Right,
+            );
+            c.text_fit(
+                tx,
+                y + 16.0,
+                12.0,
+                Weight::Semibold,
+                pal.text,
+                s.title.clone(),
+                text_right - uptime_w - 8.0 - tx,
+            );
+            c.text_fit(
+                tx,
+                y + 30.0,
+                10.5,
+                Weight::Regular,
+                pal.sub,
+                s.detail.clone(),
+                text_right - tx,
+            );
+            h
+        }
+    }
+}
+
+/// The session list under a provider's status line. Returns the y below it.
+fn session_list(c: &mut Canvas, sessions: &[SessionView], st: &WidgetState, x: f32, right: f32, y: f32) -> f32 {
+    let pal = c.pal;
+    let mut inner = Canvas::new(pal, c.m, c.hover);
+    let mut yy = y + 3.0;
+    for s in sessions {
+        yy += session_line(&mut inner, s, st, x + 3.0, right - 3.0, yy);
+    }
+    let h = yy + 3.0 - y;
+    let bg = Rect::new(x, y, right - x, h);
+    c.fill(bg, 9.0, pal.footer);
+    c.stroke(bg, 9.0, pal.rule, 1.0);
+    c.items.append(&mut inner.items);
+    c.hits.append(&mut inner.hits);
+    y + h
 }
 
 fn header(c: &mut Canvas, vm: &ViewModel, st: &WidgetState, x0: f32, y0: f32, w: f32) {
@@ -413,7 +668,7 @@ fn expanded(vm: &ViewModel, st: &WidgetState, pal: &Palette, m: &dyn Measure) ->
         if i > 0 {
             c.rule(x0 + PAD_X, x0 + w - PAD_X, y);
         }
-        y = row(&mut c, r, x0, y, w);
+        y = row(&mut c, r, st, x0, y, w);
     }
 
     if let Some(g) = &vm.idle_group {
@@ -486,6 +741,9 @@ fn pill_width(vm: &ViewModel, m: &dyn Measure) -> f32 {
 fn card_height(vm: &ViewModel) -> f32 {
     let cv = &vm.compact;
     let mut h = 10.0 + 16.0 + 8.0;
+    if !cv.card_sessions.is_empty() {
+        h += cv.card_sessions.len() as f32 * 18.0 + if cv.card_more > 0 { 18.0 } else { 0.0 } + 6.0;
+    }
     if !cv.card_meters.is_empty() {
         h += cv.card_meters.len() as f32 * 20.0 - 6.0;
     } else if cv.card_line.is_some() {
@@ -495,6 +753,9 @@ fn card_height(vm: &ViewModel) -> f32 {
     }
     if !cv.others.is_empty() {
         h += 10.0 + 8.0 + cv.others.len() as f32 * 22.0 - 6.0;
+    }
+    if !cv.card_sessions.is_empty() {
+        h += 22.0;
     }
     h + 10.0
 }
@@ -606,6 +867,49 @@ fn compact(vm: &ViewModel, st: &WidgetState, pal: &Palette, m: &dyn Measure) -> 
             right - ix - 24.0,
         );
         let mut y = cy0 + 10.0 + 16.0 + 8.0;
+        if !cv.card_sessions.is_empty() {
+            // "tg-monitor  Windows Terminal       42m"
+            for sv in &cv.card_sessions {
+                let uw = c.width(&sv.uptime, 11.0, Weight::Regular);
+                c.text(
+                    right,
+                    y + 11.5,
+                    11.0,
+                    Weight::Regular,
+                    pal.faint,
+                    sv.uptime.clone(),
+                    Align::Right,
+                );
+                let avail = right - uw - 8.0 - ix;
+                let tw = c.width(&sv.title, 11.0, Weight::Semibold).min(avail * 0.6);
+                c.text_fit(ix, y + 11.5, 11.0, Weight::Semibold, pal.text, sv.title.clone(), tw);
+                if !sv.host.is_empty() {
+                    c.text_fit(
+                        ix + tw + 6.0,
+                        y + 11.5,
+                        11.0,
+                        Weight::Regular,
+                        pal.sub,
+                        sv.host.clone(),
+                        avail - tw - 6.0,
+                    );
+                }
+                y += 18.0;
+            }
+            if cv.card_more > 0 {
+                c.text(
+                    ix,
+                    y + 11.5,
+                    11.0,
+                    Weight::Regular,
+                    pal.sub,
+                    format!("+{} more", cv.card_more),
+                    Align::Left,
+                );
+                y += 18.0;
+            }
+            y += 6.0;
+        }
         if !cv.card_meters.is_empty() {
             y = meter_grid(&mut c, &cv.card_meters, brand.accent, ix, right, y);
         } else if let Some(line) = &cv.card_line {
@@ -649,6 +953,17 @@ fn compact(vm: &ViewModel, st: &WidgetState, pal: &Palette, m: &dyn Measure) -> 
                 y += 16.0;
             }
         }
+        if !cv.card_sessions.is_empty() {
+            c.text(
+                cx0 + CARD_WIDTH / 2.0,
+                y + 18.0,
+                10.5,
+                Weight::Regular,
+                pal.faint,
+                "Click the pill to manage sessions",
+                Align::Center,
+            );
+        }
         height += card_h + 8.0;
     }
     c.finish(total_w + 2.0 * pad, height + 2.0 * pad)
@@ -667,6 +982,7 @@ mod tests {
             id,
             display_name: name,
             activity: Activity { active_sessions: n },
+            sessions: Vec::new(),
             usage: UsageState::Unavailable("n/a".into()),
             installed: true,
             setup: None,
@@ -770,5 +1086,108 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn vm_with_sessions() -> ViewModel {
+        use crate::core::state::{Session, StopState};
+        let mut claude = ProviderStatus {
+            id: ProviderId::Claude,
+            display_name: "Claude",
+            activity: Activity { active_sessions: 3 },
+            sessions: Vec::new(),
+            usage: UsageState::Unavailable("n/a".into()),
+            installed: true,
+            setup: None,
+            last_updated: None,
+        };
+        let mk = |pid, stop| Session {
+            pid,
+            start_time: 0,
+            cwd: Some(std::path::PathBuf::from(format!("/work/project-{pid}"))),
+            host: Some("Windows Terminal".into()),
+            stop,
+        };
+        claude.sessions = vec![
+            mk(10, StopState::Running),
+            mk(11, StopState::Stopping),
+            mk(
+                12,
+                StopState::Failed("No permission. Close it in its own window.".into()),
+            ),
+        ];
+        ViewModel::build(
+            &Snapshot::empty(vec![claude]),
+            &Settings::default(),
+            std::time::SystemTime::now(),
+            0,
+        )
+    }
+
+    #[test]
+    fn session_list_opens_and_asks_before_stopping() {
+        let v = vm_with_sessions();
+        let mut st = WidgetState::new(WindowMode::Expanded);
+        let closed = build(&v, &st, &DARK, &ApproxMeasure);
+        let toggle = closed
+            .hit_rect(Hit::Sessions(ProviderId::Claude))
+            .expect("status line is a button");
+        assert!(closed.hit_rect(Hit::SessionRow(10)).is_none(), "closed by default");
+
+        st.toggle_sessions(ProviderId::Claude);
+        let open = build(&v, &st, &DARK, &ApproxMeasure);
+        assert!(open.height > closed.height + 80.0, "the list adds height");
+        assert_eq!(open.hit_rect(Hit::Sessions(ProviderId::Claude)), Some(toggle));
+        assert!(open.texts().any(|t| t == "project-10"));
+        assert!(open.texts().any(|t| t == "Stopping project-11…"));
+        assert!(open.texts().any(|t| t == "Couldn't stop project-12"));
+        assert!(open.hit_rect(Hit::SessionConfirm(12)).is_some(), "Retry");
+        assert!(open.hit_rect(Hit::SessionStop(11)).is_none(), "no stop while stopping");
+
+        // Hovering a line shows its buttons; the stop button wins over the line.
+        let stop = open.hit_rect(Hit::SessionStop(10)).expect("stop button");
+        let (sx, sy) = stop.center();
+        assert_eq!(open.hit_test(sx, sy), Some(Hit::SessionStop(10)));
+        assert!(open.hit_rect(Hit::SessionFolder(10)).is_some());
+
+        st.confirm = Some(10);
+        let confirm = build(&v, &st, &DARK, &ApproxMeasure);
+        assert!(confirm.texts().any(|t| t == "Stop project-10?"));
+        assert!(confirm.hit_rect(Hit::SessionConfirm(10)).is_some());
+        assert!(confirm.hit_rect(Hit::SessionCancel).is_some());
+        assert!(confirm.height > open.height);
+
+        st.toggle_sessions(ProviderId::Claude);
+        assert_eq!(st.confirm, None, "closing the list drops the question");
+        assert!(!st.sessions_open(ProviderId::Claude));
+    }
+
+    #[test]
+    fn session_list_fits_the_window() {
+        let v = vm_with_sessions();
+        let mut st = WidgetState::new(WindowMode::Expanded);
+        st.toggle_sessions(ProviderId::Claude);
+        for (confirm, hover) in [(None, None), (Some(10), None), (None, Some(Hit::SessionRow(10)))] {
+            st.confirm = confirm;
+            st.hover = hover;
+            let s = build(&v, &st, &DARK, &ApproxMeasure);
+            let mg = shadow_margin();
+            for (r, h) in &s.hits {
+                assert!(
+                    r.x >= mg - 0.01 && r.right() <= mg + EXPANDED_WIDTH + 0.01,
+                    "{h:?} {r:?}"
+                );
+            }
+        }
+        let card = build(
+            &v,
+            &WidgetState {
+                card: Some(CardSide::Below),
+                ..WidgetState::new(WindowMode::Compact)
+            },
+            &DARK,
+            &ApproxMeasure,
+        );
+        assert!(card.texts().any(|t| t == "project-10"));
+        assert!(card.texts().any(|t| t == "Click the pill to manage sessions"));
     }
 }

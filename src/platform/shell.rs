@@ -608,6 +608,7 @@ impl Shell {
             .as_ref()
             .and_then(|s| Some((s.window.outer_position().ok()?, s.window.outer_size())));
         self.wstate.mode = mode;
+        self.wstate.confirm = None;
         self.settings.mode = mode;
         if let Some(s) = self.widget.as_mut() {
             s.controller.reset();
@@ -919,6 +920,30 @@ impl Shell {
             }
             WidgetCommand::Refresh => self.refresh_usage(),
             WidgetCommand::Setup(id) => self.run_setup(id),
+            WidgetCommand::ToggleSessions(id) => {
+                self.wstate.toggle_sessions(id);
+                self.redraw_widget(true);
+            }
+            WidgetCommand::AskStop(pid) => {
+                self.wstate.confirm = Some(pid);
+                self.redraw_widget(true);
+            }
+            WidgetCommand::CancelStop => {
+                self.wstate.confirm = None;
+                self.redraw_widget(true);
+            }
+            WidgetCommand::Stop(pid) => {
+                self.wstate.confirm = None;
+                if let Some(w) = &self.worker {
+                    w.send(WorkerCommand::StopSession(pid));
+                }
+                self.redraw_widget(true);
+            }
+            WidgetCommand::OpenFolder(pid) => {
+                if let Some(cwd) = self.snapshot.session(pid).and_then(|(_, s)| s.cwd.clone()) {
+                    system::open_path(&cwd);
+                }
+            }
         }
     }
 
@@ -995,7 +1020,16 @@ impl Shell {
                 self.refresh_agents();
                 self.settings_changed(true);
             }
-            Hit::Settings | Hit::Minimize | Hit::Expand | Hit::Setup(_) => {}
+            Hit::Settings
+            | Hit::Minimize
+            | Hit::Expand
+            | Hit::Setup(_)
+            | Hit::Sessions(_)
+            | Hit::SessionRow(_)
+            | Hit::SessionFolder(_)
+            | Hit::SessionStop(_)
+            | Hit::SessionConfirm(_)
+            | Hit::SessionCancel => {}
         }
     }
 
@@ -1287,6 +1321,10 @@ impl Shell {
         match (kind, key) {
             (Kind::Menu, Key::Named(NamedKey::Escape)) => self.close_menu(),
             (Kind::Settings, Key::Named(NamedKey::Escape)) => self.close_settings(),
+            (Kind::Widget, Key::Named(NamedKey::Escape)) if self.wstate.confirm.is_some() => {
+                self.wstate.confirm = None;
+                self.redraw_widget(true);
+            }
             (Kind::Widget, Key::Character(c)) if c.eq_ignore_ascii_case("m") => {
                 let primary = if cfg!(target_os = "macos") {
                     self.modifiers.super_key() || self.modifiers.control_key()

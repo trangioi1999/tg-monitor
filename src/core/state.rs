@@ -49,6 +49,36 @@ impl Activity {
     }
 }
 
+/// Where a request to stop a session stands.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StopState {
+    #[default]
+    Running,
+    /// Asked to stop; waiting for the process to exit.
+    Stopping,
+    /// It could not be stopped. The string says why, for the user.
+    Failed(String),
+}
+
+/// One running session of an agent: the top-most process of its process tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub pid: u32,
+    /// Seconds since the Unix epoch (0 when unknown). Identifies the process with `pid`.
+    pub start_time: u64,
+    /// The folder the session works in, when the OS lets us read it.
+    pub cwd: Option<std::path::PathBuf>,
+    /// The terminal or editor it runs in ("Windows Terminal", "VS Code").
+    pub host: Option<String>,
+    pub stop: StopState,
+}
+
+impl Session {
+    pub fn started(&self) -> Option<SystemTime> {
+        (self.start_time > 0).then(|| SystemTime::UNIX_EPOCH + Duration::from_secs(self.start_time))
+    }
+}
+
 /// Length of an account usage window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsagePeriod {
@@ -181,6 +211,8 @@ pub struct ProviderStatus {
     pub id: ProviderId,
     pub display_name: &'static str,
     pub activity: Activity,
+    /// The running sessions, oldest first. Its length is `activity.active_sessions`.
+    pub sessions: Vec<Session>,
     pub usage: UsageState,
     /// The tool is installed or has been used on this machine.
     pub installed: bool,
@@ -239,6 +271,12 @@ impl Snapshot {
     pub fn provider(&self, id: ProviderId) -> Option<&ProviderStatus> {
         self.providers.iter().find(|p| p.id == id)
     }
+
+    pub fn session(&self, pid: u32) -> Option<(ProviderId, &Session)> {
+        self.providers
+            .iter()
+            .find_map(|p| p.sessions.iter().find(|s| s.pid == pid).map(|s| (p.id, s)))
+    }
 }
 
 pub type SharedSnapshot = Arc<Snapshot>;
@@ -292,6 +330,7 @@ mod tests {
             id,
             display_name: "x",
             activity: Activity { active_sessions: n },
+            sessions: Vec::new(),
             usage: UsageState::NotChecked,
             installed: true,
             setup: None,

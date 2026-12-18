@@ -4,8 +4,11 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::core::config::{FooterMode, Settings};
+use std::path::Path;
+
 use crate::core::state::{
-    MachineMetrics, ProviderId, ProviderStatus, SetupAction, Snapshot, UsagePeriod, UsageState, UsageWindow,
+    MachineMetrics, ProviderId, ProviderStatus, Session, SetupAction, Snapshot, StopState, UsagePeriod, UsageState,
+    UsageWindow,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +94,32 @@ impl SetupView {
     }
 }
 
+/// Where a session row stands.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionRowState {
+    Running,
+    Stopping,
+    /// It could not be stopped, and why.
+    Failed(String),
+}
+
+/// One line of a provider's session list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionView {
+    pub pid: u32,
+    /// The project folder's name ("tg-monitor"), numbered when two share it.
+    pub title: String,
+    /// Where it runs and the folder: "Windows Terminal · ~/code/tg-monitor".
+    pub detail: String,
+    /// The terminal or editor alone, for the pill's hover card.
+    pub host: String,
+    /// How long it has run: "42m", "2h 5m".
+    pub uptime: String,
+    pub state: SessionRowState,
+    /// The folder is known, so "Open folder" can be offered.
+    pub has_folder: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowView {
     pub id: ProviderId,
@@ -104,6 +133,8 @@ pub struct RowView {
     /// Why usage is missing, or "Checking usage…".
     pub note: Option<String>,
     pub setup: Option<SetupView>,
+    /// The running sessions, oldest first.
+    pub sessions: Vec<SessionView>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -157,8 +188,14 @@ pub struct CompactView {
     pub card_title: String,
     pub card_meters: Vec<MeterView>,
     pub card_line: Option<String>,
+    /// The pinned provider's sessions (at most [`CARD_SESSIONS`]), and how many more there are.
+    pub card_sessions: Vec<SessionView>,
+    pub card_more: usize,
     pub others: Vec<CardRow>,
 }
+
+/// Sessions listed in the pill's hover card.
+pub const CARD_SESSIONS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewModel {
@@ -320,6 +357,70 @@ fn credits_for(w: &UsageWindow) -> Option<CreditsView> {
     })
 }
 
+/// A folder for display: the home folder shown as `~`, with `/` separators on
+/// macOS and `\` on Windows, as the OS writes them.
+pub fn display_path(path: &Path, home: Option<&Path>) -> String {
+    if let Some(home) = home
+        && let Ok(rest) = path.strip_prefix(home)
+    {
+        let rest = rest.to_string_lossy();
+        if rest.is_empty() {
+            return "~".into();
+        }
+        return format!("~{}{rest}", std::path::MAIN_SEPARATOR);
+    }
+    path.to_string_lossy().into_owned()
+}
+
+fn session_title(s: &Session, home: Option<&Path>) -> String {
+    let Some(cwd) = &s.cwd else {
+        return format!("Session {}", s.pid);
+    };
+    if home == Some(cwd.as_path()) {
+        return "~".into();
+    }
+    cwd.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| display_path(cwd, home))
+}
+
+pub fn sessions_for(p: &ProviderStatus, now: SystemTime, home: Option<&Path>) -> Vec<SessionView> {
+    let mut seen: Vec<String> = Vec::new();
+    p.sessions
+        .iter()
+        .map(|s| {
+            let base = session_title(s, home);
+            let n = seen.iter().filter(|t| **t == base).count();
+            seen.push(base.clone());
+            let title = if n > 0 { format!("{base} #{}", n + 1) } else { base };
+            let host = s.host.clone().unwrap_or_default();
+            let folder = s.cwd.as_deref().map(|c| display_path(c, home));
+            let detail = match (s.host.as_deref(), folder) {
+                (Some(h), Some(f)) => format!("{h} · {f}"),
+                (Some(h), None) => h.to_owned(),
+                (None, Some(f)) => f,
+                (None, None) => format!("PID {}", s.pid),
+            };
+            SessionView {
+                pid: s.pid,
+                title,
+                detail,
+                host,
+                uptime: s
+                    .started()
+                    .map(|t| format_countdown(now.duration_since(t).unwrap_or_default()))
+                    .unwrap_or_default(),
+                state: match &s.stop {
+                    StopState::Running => SessionRowState::Running,
+                    StopState::Stopping => SessionRowState::Stopping,
+                    StopState::Failed(why) => SessionRowState::Failed(why.clone()),
+                },
+                has_folder: s.cwd.is_some(),
+            }
+        })
+        .collect()
+}
+
 fn sessions_text(n: u32) -> String {
     match n {
         1 => "1 session".into(),
@@ -327,7 +428,7 @@ fn sessions_text(n: u32) -> String {
     }
 }
 
-fn row_for(p: &ProviderStatus, now: SystemTime) -> RowView {
+fn row_for(p: &ProviderStatus, now: SystemTime, home: Option<&Path>) -> RowView {
     let status = if p.activity.is_running() {
         RowStatus::Running(p.activity.active_sessions)
     } else {
@@ -343,6 +444,7 @@ fn row_for(p: &ProviderStatus, now: SystemTime) -> RowView {
         credits: None,
         note: None,
         setup: None,
+        sessions: sessions_for(p, now, home),
     };
     match &p.usage {
         UsageState::Available { windows, plan, .. } => {
@@ -457,13 +559,15 @@ impl ViewModel {
             .iter()
             .filter(|p| !settings.provider(p.id).disabled)
             .collect();
+        let home = crate::platform::home_dir();
+        let home = home.as_deref();
         let mut rows = Vec::new();
         let mut idle = Vec::new();
         // Only tools found on this machine (installed, used before, or running) are shown.
         for p in &shown {
             let has_usage = matches!(p.usage, UsageState::Available { .. });
             if p.activity.is_running() || has_usage || (p.installed && WITH_USAGE.contains(&p.id)) {
-                rows.push(row_for(p, now));
+                rows.push(row_for(p, now, home));
             } else if p.installed {
                 idle.push(*p);
             }
@@ -510,6 +614,8 @@ impl ViewModel {
                     .map(|c| format!("{} / {} {}", c.used, c.limit, c.unit))
                     .or_else(|| r.setup.as_ref().map(|s| s.status.to_owned()))
                     .or_else(|| r.note.clone()),
+                card_sessions: r.sessions.iter().take(CARD_SESSIONS).cloned().collect(),
+                card_more: r.sessions.len().saturating_sub(CARD_SESSIONS),
                 others: rows
                     .iter()
                     .filter(|o| o.id != r.id)
@@ -535,6 +641,8 @@ impl ViewModel {
                 card_title: "No agents found".into(),
                 card_meters: Vec::new(),
                 card_line: None,
+                card_sessions: Vec::new(),
+                card_more: 0,
                 others: Vec::new(),
             },
         };
@@ -595,6 +703,7 @@ mod tests {
             activity: Activity {
                 active_sessions: sessions,
             },
+            sessions: Vec::new(),
             usage,
             installed: true,
             setup: None,
@@ -814,5 +923,81 @@ mod tests {
         let a = ViewModel::build(&snap, &Settings::default(), now, 0);
         let b = ViewModel::build(&snap, &Settings::default(), now + Duration::from_secs(1), 0);
         assert_eq!(a, b, "no redraw needed when nothing visible changed");
+    }
+
+    #[test]
+    fn session_views() {
+        use crate::core::state::{Session, StopState};
+        use std::path::PathBuf;
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        let home = PathBuf::from("/home/u");
+        let started = |mins: u64| 100_000 - mins * 60;
+        let mut p = status(ProviderId::Claude, "Claude", 4, UsageState::NotChecked);
+        p.sessions = vec![
+            Session {
+                pid: 10,
+                start_time: started(42),
+                cwd: Some(home.join("code/tg-monitor")),
+                host: Some("Windows Terminal".into()),
+                stop: StopState::Running,
+            },
+            Session {
+                pid: 11,
+                start_time: started(3),
+                cwd: Some(PathBuf::from("/srv/tg-monitor")),
+                host: None,
+                stop: StopState::Stopping,
+            },
+            Session {
+                pid: 12,
+                start_time: 0,
+                cwd: None,
+                host: Some("VS Code".into()),
+                stop: StopState::Failed("No permission.".into()),
+            },
+            Session {
+                pid: 13,
+                start_time: started(125),
+                cwd: Some(home.clone()),
+                host: None,
+                stop: StopState::Running,
+            },
+        ];
+        let v = sessions_for(&p, now, Some(&home));
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(v[0].title, "tg-monitor");
+        assert_eq!(v[0].detail, format!("Windows Terminal · ~{sep}code/tg-monitor"));
+        assert_eq!(v[0].uptime, "42m");
+        assert!(v[0].has_folder);
+        assert_eq!(v[1].title, "tg-monitor #2", "same folder name is numbered");
+        assert_eq!(v[1].detail, "/srv/tg-monitor");
+        assert_eq!(v[1].state, SessionRowState::Stopping);
+        assert_eq!(v[2].title, "Session 12");
+        assert_eq!(v[2].detail, "VS Code");
+        assert_eq!(v[2].uptime, "");
+        assert!(!v[2].has_folder);
+        assert_eq!(v[2].state, SessionRowState::Failed("No permission.".into()));
+        assert_eq!(v[3].title, "~");
+        assert_eq!(v[3].uptime, "2h 5m");
+    }
+
+    #[test]
+    fn pill_card_lists_the_pinned_providers_sessions() {
+        use crate::core::state::{Session, StopState};
+        let now = SystemTime::now();
+        let mut p = status(ProviderId::Claude, "Claude", 5, UsageState::NotChecked);
+        p.sessions = (1..=5)
+            .map(|pid| Session {
+                pid,
+                start_time: 0,
+                cwd: None,
+                host: None,
+                stop: StopState::Running,
+            })
+            .collect();
+        let vm = ViewModel::build(&Snapshot::empty(vec![p]), &Settings::default(), now, 0);
+        assert_eq!(vm.rows[0].sessions.len(), 5);
+        assert_eq!(vm.compact.card_sessions.len(), CARD_SESSIONS);
+        assert_eq!(vm.compact.card_more, 2);
     }
 }
