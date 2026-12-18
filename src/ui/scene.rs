@@ -3,7 +3,7 @@
 //! deterministic, so layout and hit-testing are unit-tested without a window.
 
 use super::theme::{Palette, Rgba};
-use crate::core::config::{FooterMode, ThemePref};
+use crate::core::config::{CollapseTo, FooterMode, ThemePref};
 use crate::core::state::ProviderId;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -187,6 +187,7 @@ pub enum Hit {
     Tab(SettingsTab),
     Theme(ThemePref),
     Footer(FooterMode),
+    CollapseTo(CollapseTo),
     PillProvider,
     ToggleClickThrough,
     ToggleLaunchAtLogin,

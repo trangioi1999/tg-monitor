@@ -49,6 +49,7 @@ fn demo_snapshot(now: SystemTime) -> Snapshot {
         stop: StopState::Running,
         name: None,
         context: None,
+        activity: None,
     };
     let mut snap = Snapshot {
         providers: vec![
@@ -153,6 +154,16 @@ fn demo_snapshot(now: SystemTime) -> Snapshot {
     snap.providers[0].sessions[0].context = Some(ctx("Sonnet", 34.0, 68_000, 200_000, 1));
     snap.providers[0].sessions[1].context = Some(ctx("Opus", 81.0, 322_500, 400_000, 2));
     snap.providers[0].sessions[1].name = Some("Session list and context rings".into());
+    // What each is doing, from the tail of its transcript.
+    let since = |secs: u64| now.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64 - secs as i64;
+    snap.providers[0].sessions[0].activity = Some(SessionActivity {
+        step: SessionStep::Waiting(None),
+        since: since(180),
+    });
+    snap.providers[0].sessions[1].activity = Some(SessionActivity {
+        step: SessionStep::Tool("Cloning repo, list files, commits and issues".into()),
+        since: since(8),
+    });
     snap.providers[1].sessions = vec![session(9120, 72, "api-gateway", "PowerShell")];
     snap.providers[2].sessions = vec![session(7781, 15, "mobile-app", "Antigravity")];
     snap
