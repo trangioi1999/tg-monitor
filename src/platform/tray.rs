@@ -21,6 +21,7 @@ pub enum MenuCommand {
     OpenSettings,
     ClaudeSetup,
     OpenDataFolder,
+    Install,
     Quit,
 }
 
@@ -36,11 +37,13 @@ pub struct AppMenu {
     settings: MenuItem,
     claude_setup: MenuItem,
     open_data: MenuItem,
+    /// "Install on this computer…", only while this copy is not installed.
+    install: Option<MenuItem>,
     quit: MenuItem,
 }
 
 impl AppMenu {
-    pub fn new(settings: &Settings) -> AppMenu {
+    pub fn new(settings: &Settings, installable: bool) -> AppMenu {
         let m = AppMenu {
             menu: Menu::new(),
             show: MenuItem::new("Hide widget", true, None),
@@ -65,6 +68,7 @@ impl AppMenu {
             settings: MenuItem::new("Settings…", true, None),
             claude_setup: MenuItem::new("Connect Claude usage…", true, None),
             open_data: MenuItem::new("Open data folder", true, None),
+            install: installable.then(|| MenuItem::new("Install on this computer…", true, None)),
             quit: MenuItem::new("Quit TG Monitor", true, None),
         };
         let size_menu = Submenu::new("Widget size", true);
@@ -85,9 +89,11 @@ impl AppMenu {
             &m.settings,
             &m.claude_setup,
             &m.open_data,
-            &sep(),
-            &m.quit,
         ]);
+        if let Some(install) = &m.install {
+            let _ = m.menu.append_items(&[&sep(), install]);
+        }
+        let _ = m.menu.append_items(&[&sep(), &m.quit]);
         m.sync(settings, true, false);
         m
     }
@@ -129,6 +135,8 @@ impl AppMenu {
             MenuCommand::ClaudeSetup
         } else if is(self.open_data.id()) {
             MenuCommand::OpenDataFolder
+        } else if self.install.as_ref().is_some_and(|i| is(i.id())) {
+            MenuCommand::Install
         } else if is(self.quit.id()) {
             MenuCommand::Quit
         } else if let Some((_, s)) = self.sizes.iter().find(|(item, _)| is(item.id())) {

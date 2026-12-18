@@ -16,6 +16,7 @@ USAGE:
                                   Claude Code statusLine bridge (reads JSON on stdin)
     tg-monitor --bench <secs>     Run the widget, then print resource measurements as JSON
     tg-monitor --scan             Print detected agent processes and session counts as JSON
+    tg-monitor --uninstall        Windows: remove the installed copy (Settings > Apps runs this)
     tg-monitor --version
 
 ENVIRONMENT:
@@ -42,6 +43,7 @@ fn main() {
             println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
         }
         Some("--version" | "-V") => println!("tg-monitor {}", env!("CARGO_PKG_VERSION")),
+        Some("--uninstall") => std::process::exit(uninstall(&data_dir)),
         Some("--help" | "-h") => print!("{HELP}"),
         _ => {
             let bench = args
@@ -51,6 +53,48 @@ fn main() {
             std::process::exit(run(data_dir, bench));
         }
     }
+}
+
+/// Removes the installed copy: its shortcut, its Settings > Apps entry, launch at
+/// login and Claude's status line bridge to it. The data folder is kept.
+#[cfg(windows)]
+fn uninstall(data_dir: &std::path::Path) -> i32 {
+    use platform::system;
+    use tg_monitor::providers::claude::connect;
+    // A running widget holds the instance lock (and its exe, which cannot be deleted).
+    if let Ok(lock) = std::fs::File::create(data_dir.join("instance.lock"))
+        && lock.try_lock().is_err()
+    {
+        system::alert(
+            "Uninstall TG Monitor",
+            "TG Monitor is running. Quit it first (tray icon > Quit TG Monitor), then uninstall again.",
+        );
+        return 1;
+    }
+    if !system::confirm(
+        "Uninstall TG Monitor",
+        "Remove TG Monitor from this computer? Your settings and usage history stay in its data folder.",
+        "Uninstall",
+    ) {
+        return 1;
+    }
+    if let (Some(file), Ok(exe)) = (connect::settings_path(), std::env::current_exe())
+        && connect::is_connected_to(&file, &exe)
+        && let Err(e) = connect::disconnect(&file, data_dir)
+    {
+        system::alert(
+            "Uninstall TG Monitor",
+            &format!("Claude's status line could not be restored: {e}"),
+        );
+    }
+    platform::install::uninstall();
+    0
+}
+
+#[cfg(not(windows))]
+fn uninstall(_data_dir: &std::path::Path) -> i32 {
+    eprintln!("To remove TG Monitor on macOS, quit it and move it from Applications to the Trash.");
+    2
 }
 
 #[cfg(any(windows, target_os = "macos"))]

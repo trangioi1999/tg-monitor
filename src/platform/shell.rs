@@ -26,6 +26,7 @@ use crate::app::{Action, Controller, WidgetCommand, widget_click};
 use crate::core::config::{SIZES, SavedPosition, Settings, WindowMode, size_index};
 use crate::core::scheduler::{SnapshotSink, Worker, WorkerCommand, initial_statuses};
 use crate::core::state::{ProviderId, SetupAction, SharedSnapshot, Snapshot, UsageState};
+use crate::platform::install::{self, Placement};
 use crate::storage::settings::SettingsStore;
 use crate::ui::menu::{self, MenuView};
 use crate::ui::renderer::{Renderer, pixel_size};
@@ -175,7 +176,16 @@ struct Shell {
     place_at: Option<PhysicalPosition<i32>>,
     /// Next time the widget is put back on top (see `window::keep_on_top`).
     top_check_at: Instant,
+    /// Where this copy runs from: offers to install it when it is not installed.
+    placement: Placement,
+    /// When to offer installing, once, a moment after the first start.
+    install_offer_at: Option<Instant>,
+    /// Started after this process has exited: the newly installed copy.
+    relaunch: Option<std::process::Command>,
 }
+
+/// How long after start the install offer waits, so the widget is on screen first.
+const INSTALL_OFFER_DELAY: Duration = Duration::from_millis(1500);
 
 /// The top-left of a window of `new` size that keeps the corner of `old_pos`/`old`
 /// nearest the monitor's edges where it was.
@@ -225,6 +235,17 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
     // The older AI Monitor build registered itself under another name.
     system::migrate_legacy_autostart();
     settings.launch_at_login = system::is_launch_at_login();
+    // The copy that was just installed: start with the computer from now on.
+    let just_installed = std::env::args().any(|a| a == install::INSTALLED_ARG);
+    if just_installed && bench_secs.is_none() {
+        settings.install_offered = true;
+        match system::set_launch_at_login(true) {
+            Ok(()) => settings.launch_at_login = true,
+            Err(e) => tracing::warn!("cannot turn on launch at login: {e}"),
+        }
+    }
+    let placement = install::current();
+    tracing::info!("placement: {placement:?}");
     // A new version unpacked to another folder: keep Claude usage connected to it.
     if bench_secs.is_none() {
         use crate::providers::claude::connect;
@@ -262,6 +283,8 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
     });
 
     let worker = Worker::spawn(settings.clone(), data_dir.clone(), ProxySink(proxy));
+    let settings_offered = settings.install_offered;
+    let starts_at_login = settings.launch_at_login;
     let now = Instant::now();
     let mut shell = Shell {
         store,
@@ -298,6 +321,12 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
         pill_home: None,
         place_at: None,
         top_check_at: now,
+        install_offer_at: (!settings_offered
+            && bench_secs.is_none()
+            && (placement.can_install() || (placement == Placement::Installed && !starts_at_login)))
+            .then(|| now + INSTALL_OFFER_DELAY),
+        placement,
+        relaunch: None,
         bench: bench_secs.map(|s| Bench {
             started: now,
             until: now + Duration::from_secs(s.max(1)),
@@ -317,6 +346,18 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
     }
     shell.save_now();
     drop(lock);
+    if let Some(mut cmd) = shell.relaunch.take() {
+        // The single-instance lock is released, so the installed copy can start.
+        if let Err(e) = cmd.spawn() {
+            tracing::error!("cannot start the installed copy: {e}");
+            system::alert(
+                "TG Monitor",
+                &format!(
+                    "TG Monitor was installed but could not be started: {e}\n\nStart it from the Start menu or Applications."
+                ),
+            );
+        }
+    }
     match result {
         Ok(()) => 0,
         Err(e) => {
@@ -1061,9 +1102,62 @@ impl Shell {
             }
             MenuCommand::ClaudeSetup => self.toggle_claude_connection(),
             MenuCommand::OpenDataFolder => system::open_path(&self.data_dir),
+            MenuCommand::Install => self.offer_install(el),
             MenuCommand::Quit => {
                 self.save_now();
                 el.exit();
+            }
+        }
+    }
+
+    /// Asks to install this copy; on yes, installs it, quits, and starts the copy.
+    fn offer_install(&mut self, el: &ActiveEventLoop) {
+        self.install_offer_at = None;
+        if !self.settings.install_offered {
+            self.settings.install_offered = true;
+            self.schedule_save();
+        }
+        let (source, target) = match self.placement.clone() {
+            Placement::Portable { source, target } => (source, target),
+            Placement::Installed => {
+                // Installed by hand (dragged to Applications): only launch at login is missing.
+                if !self.settings.launch_at_login
+                    && system::confirm(
+                        "Start with your computer",
+                        "Start TG Monitor automatically when you sign in? You can change this later in Settings.",
+                        "Turn on",
+                    )
+                {
+                    self.toggle_launch_at_login();
+                }
+                return;
+            }
+            Placement::Unsupported => return,
+        };
+        let place = if cfg!(windows) {
+            "It is added to the Start menu and to Settings > Apps."
+        } else {
+            "It is added to Applications."
+        };
+        let question = format!(
+            "TG Monitor is running from a downloaded file, so it does not start again after a restart.\n\n\
+             Install it to {}? {place} It then starts when you sign in. Your settings are kept, and you can \
+             delete the downloaded file afterwards.",
+            install::target_folder(&target),
+        );
+        if !system::confirm("Install TG Monitor", &question, "Install") {
+            return;
+        }
+        match install::install(&source, &target) {
+            Ok(cmd) => {
+                tracing::info!("installed to {}", target.display());
+                self.relaunch = Some(cmd);
+                self.save_now();
+                el.exit();
+            }
+            Err(e) => {
+                tracing::warn!("install failed: {e}");
+                system::alert("Install TG Monitor", &format!("TG Monitor could not be installed: {e}"));
             }
         }
     }
@@ -1506,7 +1600,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             return;
         }
         // On macOS, tray and hotkey must be created once the event loop runs.
-        let menu = AppMenu::new(&self.settings);
+        let menu = AppMenu::new(&self.settings, self.placement.can_install());
         self.tray = super::tray::build_tray(&menu.menu);
         self.tray_menu = Some(menu);
         self.hotkey = Hotkey::register();
@@ -1623,6 +1717,14 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.card_due = None;
             self.show_card();
         }
+        if self.install_offer_at.is_some_and(|t| now >= t) {
+            if self.menu_win.is_some() || self.settings_win.is_some() {
+                // Not over an open menu or Settings: ask a little later.
+                self.install_offer_at = Some(now + INSTALL_OFFER_DELAY);
+            } else {
+                self.offer_install(el);
+            }
+        }
         let refresh_wake = self.refresh_tick(now);
         self.bench_tick(el);
         // Not while the menu or Settings is open: they overlap the widget and
@@ -1645,6 +1747,7 @@ impl ApplicationHandler<UserEvent> for Shell {
         }
         at(self.save_at);
         at(self.card_due);
+        at(self.install_offer_at);
         at(refresh_wake);
         if let Some(w) = self.bench.as_ref().and_then(|b| b.walk.as_ref())
             && w.step < WALK_STEPS.len()

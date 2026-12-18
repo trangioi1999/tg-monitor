@@ -21,12 +21,14 @@ Codex CLI and Gemini CLI.
 | ![First run](docs/screenshots/first-run.png) | ![Light theme](docs/screenshots/light.png) |
 | **Gear menu** | **Settings: General** |
 | ![Gear menu](docs/screenshots/gear-menu.png) | ![Settings, General tab](docs/screenshots/settings-general.png) |
-| **Settings: Agents** | |
-| ![Settings, Agents tab](docs/screenshots/settings-agents.png) | |
+| **Settings: Agents** | **Sessions of an agent** |
+| ![Settings, Agents tab](docs/screenshots/settings-agents.png) | ![Session list](docs/screenshots/sessions.png) |
+| **Stopping a session** | |
+| ![Stop a session: confirm, stopping, could not stop](docs/screenshots/sessions-stop.png) | |
 
-The screenshots were drawn on Windows (Segoe UI through DirectWrite) by the app's own
-renderer (`cargo run --example render_preview`), from demo data. The numbers in them are not
-real usage.
+The screenshots were drawn by the app's own renderer (`cargo run --example render_preview`),
+from demo data, on Windows (Segoe UI through DirectWrite); the two session screenshots were
+drawn on Linux. The numbers, folders and sessions in them are not real.
 
 ## What it shows
 
@@ -49,11 +51,28 @@ from the provider's own data. When that data cannot be read, the widget says
 
 Download the artifact for your OS from the latest CI run (workflow `ci`):
 
-- `tg-monitor-windows-x64.exe`: a single executable with no installer and no runtime to install.
-- `tg-monitor-macos-arm64.app.zip` / `tg-monitor-macos-x64.app.zip`: unzip, then move the app
-  to `/Applications`.
-  - These builds are signed ad hoc, not notarized. On first launch, right-click the app and
-    choose **Open**, or run:
+- `tg-monitor-windows-x64.exe`: a single executable with no runtime to install.
+- `tg-monitor-macos-arm64.app.zip` / `tg-monitor-macos-x64.app.zip`: unzip the app.
+
+Start it from where you downloaded it. On its first start it offers to **install itself**
+(also in the tray menu as **Install on this computer…**):
+
+| | Installed to | Also |
+|---|---|---|
+| Windows | `%LOCALAPPDATA%\Programs\TG Monitor\tg-monitor.exe` | Start menu shortcut, entry in Settings › Apps |
+| macOS | `/Applications/TG Monitor.app` (`~/Applications` if `/Applications` is not writable) | quarantine flag removed from the copy |
+
+The installed copy then starts at once and **starts when you sign in** from then on. Your
+settings, history and Claude usage connection carry over. You can delete the download.
+If you moved the app to Applications yourself, it asks once whether to start at login.
+To update, start the new download and choose **Install on this computer…** again.
+
+To uninstall on Windows, quit TG Monitor and remove it in Settings › Apps (this runs
+`tg-monitor --uninstall`, which also restores Claude's status line). On macOS, quit it,
+turn off **Launch at login**, and move the app to the Trash. The data folder is kept.
+
+- The macOS builds are signed ad hoc, not notarized. On first launch, right-click the app and
+  choose **Open**, or run:
 
 ```bash
 xattr -dr com.apple.quarantine "/Applications/tg-monitor-macos-arm64.app"
@@ -72,7 +91,16 @@ packaging/macos/bundle.sh target/release/tg-monitor dist/TG-Monitor.app
 ## Using it
 
 - **Click** the pill to expand it. Click **–** in the panel header (or press **Ctrl+M**) to collapse it again.
-- **Hover** the pill to see a small card with the limits of every agent.
+- **Hover** the pill to see a small card with the limits of every agent and the sessions of
+  the pill's agent.
+- Click **N sessions running ›** on an agent's row to list its sessions: the project folder,
+  the terminal or editor it runs in (Windows Terminal, VS Code, iTerm…), its folder and how
+  long it has run. Hover a session for **Open folder** and **Stop**.
+  - **Stop** asks first, in the same line. Windows ends the session and every process it
+    started; macOS asks it to exit, and ends it after 3 seconds if it has not. Unfinished work
+    in that session is lost.
+  - A session that runs as administrator (or as another user) cannot be stopped from here.
+    The line says so; close it in its own window.
 - **Drag** to move the widget. Its position is remembered. If that display is gone, the widget moves back on screen.
 - The **↻** button in the header refreshes usage now.
 - The **gear** button (or a right-click on the widget) opens the menu: size, collapse to pill,
@@ -124,15 +152,17 @@ the widget shows Unavailable instead of guessing.
 ## Privacy
 
 - No network requests of its own. It sends nothing to any third party.
-- Process detection reads the executable path. For `node`/`bun`/`deno` it also keeps
+- Process detection reads the executable path, and for each session the folder it runs in.
+  Sessions are stopped only when you click Stop and confirm. For `node`/`bun`/`deno` it also keeps
   path-like script arguments, so it can tell `@anthropic-ai/claude-code` from other scripts.
   It never captures prompts or other arguments, and never reads source files.
 - No passwords or tokens are stored or logged.
 
 ## Troubleshooting
 
-`tg-monitor --scan` prints the agent processes it detects as JSON: the session count per
-provider, plus each matched process's pid, parent, name and executable path. Use it to
+`tg-monitor --scan` prints the agent processes it detects as JSON: the sessions per
+provider (each with its pid and the terminal or editor it runs in), plus each matched
+process's pid, parent, name and executable path. Use it to
 check detection on your machine. If an agent is installed somewhere unusual, add its process name to
 `extra_process_names` for that provider in `settings.json`.
 
