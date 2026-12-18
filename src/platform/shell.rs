@@ -238,6 +238,11 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
 
     let store = SettingsStore::new(&data_dir);
     let mut settings = store.load();
+    if bench_secs.is_some() {
+        // The UI walk measures the pill; collapsed into the menu bar there is no
+        // window to measure. Benches do not save settings.
+        settings.collapse_to = CollapseTo::Pill;
+    }
     // The older AI Monitor build registered itself under another name.
     system::migrate_legacy_autostart();
     settings.launch_at_login = system::is_launch_at_login();
