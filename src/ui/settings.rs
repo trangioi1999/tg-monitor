@@ -2,7 +2,7 @@
 
 use super::scene::{Align, Canvas, Hit, IconKind, Measure, Rect, Scene, SettingsTab, Weight, shadow_margin};
 use super::theme::{Palette, RADIUS, Rgba, SETTINGS_WIDTH};
-use crate::core::config::{FooterMode, SIZES, Settings, ThemePref, size_index};
+use crate::core::config::{CollapseTo, FooterMode, SIZES, Settings, ThemePref, size_index};
 use crate::core::state::{ProviderId, SetupAction, Snapshot, UsageState};
 
 /// Process scan interval choices, in seconds.
@@ -46,6 +46,7 @@ pub struct SettingsView {
     pub theme: ThemePref,
     pub size_index: usize,
     pub footer: FooterMode,
+    pub collapse: CollapseTo,
     pub pill: ProviderId,
     pub pill_name: String,
     pub topmost: bool,
@@ -166,6 +167,7 @@ impl SettingsView {
             theme: settings.theme,
             size_index: size_index(settings.ui_scale),
             footer: settings.footer,
+            collapse: settings.collapse_to,
             pill,
             pill_name,
             topmost: settings.always_on_top,
@@ -331,7 +333,7 @@ fn agent_rows(c: &mut Canvas, x: f32, w: f32, mut y: f32, agents: &[&AgentInfo])
             text_right - tx,
         );
         let (dot, color): (Rgba, Rgba) = if a.ok {
-            (pal.green_dot, pal.green)
+            (pal.green_dot, pal.sub)
         } else {
             (pal.idle, pal.sub)
         };
@@ -419,7 +421,25 @@ fn general(c: &mut Canvas, v: &SettingsView, x: f32, w: f32, y: f32) -> f32 {
             control: Control::Select(v.pill_name.clone(), Some(IconKind::Provider(v.pill)), Hit::PillProvider),
         },
     ];
-    let window = [
+    let mut window = Vec::new();
+    if cfg!(target_os = "macos") {
+        window.push(RowSpec {
+            title: "When collapsed",
+            new: true,
+            hint: Some("The menu bar shows the pinned agents' %. Click it to open the panel."),
+            control: Control::Seg(
+                vec![
+                    ("Menu bar", Hit::CollapseTo(CollapseTo::MenuBar)),
+                    ("Floating pill", Hit::CollapseTo(CollapseTo::Pill)),
+                ],
+                match v.collapse {
+                    CollapseTo::MenuBar => 0,
+                    CollapseTo::Pill => 1,
+                },
+            ),
+        });
+    }
+    window.extend([
         RowSpec {
             title: "Always on top",
             new: false,
@@ -446,7 +466,7 @@ fn general(c: &mut Canvas, v: &SettingsView, x: f32, w: f32, y: f32) -> f32 {
             hint: None,
             control: Control::Switch(v.login, Hit::ToggleLaunchAtLogin),
         },
-    ];
+    ]);
     let refresh = [
         RowSpec {
             title: "Look for running agents",
@@ -594,6 +614,7 @@ mod tests {
             theme: ThemePref::Auto,
             size_index: 1,
             footer: FooterMode::Machine,
+            collapse: CollapseTo::MenuBar,
             pill: ProviderId::Claude,
             pill_name: "Claude".into(),
             topmost: true,

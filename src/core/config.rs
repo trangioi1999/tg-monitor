@@ -53,6 +53,27 @@ pub enum FooterMode {
     App,
 }
 
+/// Where the widget goes when it is collapsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollapseTo {
+    /// macOS: into the menu bar, as the pinned agents' percentages next to the
+    /// icon. A click on it opens the panel under it.
+    MenuBar,
+    /// A small pill that floats on the desktop and can be dragged.
+    Pill,
+}
+
+impl Default for CollapseTo {
+    fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            CollapseTo::MenuBar
+        } else {
+            CollapseTo::Pill
+        }
+    }
+}
+
 /// Saved top-left window position in physical pixels of the virtual desktop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedPosition {
@@ -83,6 +104,8 @@ pub struct Settings {
     pub launch_at_login: bool,
     pub theme: ThemePref,
     pub footer: FooterMode,
+    /// Where the widget goes when collapsed (the menu bar is macOS only).
+    pub collapse_to: CollapseTo,
     /// Widget size multiplier on top of the display scale (the "resize" control).
     pub ui_scale: f32,
     /// Seconds between process scans (clamped to 1–60).
@@ -116,6 +139,7 @@ impl Default for Settings {
             launch_at_login: false,
             theme: ThemePref::Auto,
             footer: FooterMode::Machine,
+            collapse_to: CollapseTo::default(),
             ui_scale: 1.0,
             process_scan_secs: 3,
             usage_refresh_secs: 300,

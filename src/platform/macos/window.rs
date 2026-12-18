@@ -12,6 +12,7 @@ use objc2_app_kit::{
     NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage, NSView, NSWindow, NSWindowCollectionBehavior,
 };
 use objc2_foundation::NSSize;
+use objc2_quartz_core::{CALayer, CATransaction};
 use tiny_skia::Pixmap;
 use tray_icon::menu::{ContextMenu, Menu};
 use winit::dpi::PhysicalPosition;
@@ -75,10 +76,27 @@ impl Presenter {
             let image = NSImage::initWithSize(NSImage::alloc(), points);
             image.addRepresentation(&rep);
             view.setWantsLayer(true);
-            if let Some(layer) = view.layer() {
+            if let Some(root) = view.layer() {
+                // The image goes on a sublayer of our own, not on the view's layer:
+                // AppKit redraws a view's own layer when the window is shown or
+                // becomes key, which wiped the contents of the menu and Settings
+                // (painted once as they open) and left them fully transparent.
+                let content = match root.sublayers().and_then(|subs| subs.firstObject()) {
+                    Some(l) => l,
+                    None => {
+                        let l = CALayer::new();
+                        root.addSublayer(&l);
+                        l
+                    }
+                };
+                // No implicit animations: a new frame replaces the old one at once.
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                content.setFrame(root.bounds());
                 let obj: &AnyObject = &image;
-                layer.setContents(Some(obj));
-                layer.setContentsScale(scale);
+                content.setContents(Some(obj));
+                content.setContentsScale(scale);
+                CATransaction::commit();
             }
         }
         if let Some(p) = pos {

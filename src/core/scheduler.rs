@@ -102,6 +102,8 @@ struct Monitor {
     next_install_check: Instant,
     /// Sessions the user asked to stop, by PID.
     stops: std::collections::HashMap<u32, PendingStop>,
+    /// Tails of running Claude sessions' transcripts: what each is doing.
+    transcripts: crate::providers::claude::transcript::Transcripts,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +162,7 @@ impl Monitor {
             next_scan: Instant::now(),
             next_install_check: Instant::now(),
             stops: Default::default(),
+            transcripts: crate::providers::claude::transcript::Transcripts::new(),
         }
     }
 
@@ -203,8 +206,18 @@ impl Monitor {
         } else {
             Vec::new()
         };
+        let scan_at = Instant::now();
         for (status, roots) in self.statuses.iter_mut().zip(roots) {
             let is_claude = status.id == ProviderId::Claude;
+            // A folder identifies a transcript only when one session works in it.
+            let shared_cwd = |cwd: &std::path::Path| {
+                roots
+                    .iter()
+                    .filter(|pid| dirs.get(pid).is_some_and(|d| d == cwd))
+                    .count()
+                    > 1
+            };
+            let transcripts = &mut self.transcripts;
             let mut sessions: Vec<Session> = roots
                 .iter()
                 .filter_map(|pid| table.get(*pid))
@@ -222,6 +235,17 @@ impl Monitor {
                         stop: stop_state(&self.stops, p.pid),
                         name: rec.and_then(|r| r.name.clone()),
                         context: rec.and_then(|r| r.usage()),
+                        activity: if is_claude {
+                            let cwd = dirs.get(&p.pid).filter(|d| !shared_cwd(d));
+                            transcripts.activity(
+                                rec.map(|r| r.session_id.as_str()),
+                                cwd.map(|d| d.as_path()),
+                                p.start_time,
+                                scan_at,
+                            )
+                        } else {
+                            None
+                        },
                     }
                 })
                 .collect();
@@ -229,6 +253,7 @@ impl Monitor {
             status.activity.active_sessions = sessions.len() as u32;
             status.sessions = sessions;
         }
+        self.transcripts.finish_scan();
     }
 
     /// Drops stops whose process has exited, escalates (Unix) or gives up on
@@ -491,6 +516,7 @@ mod tests {
             used_tokens: 1,
             window_tokens: 2,
             pids,
+            session_id: String::new(),
         };
         let records = [
             rec(vec![900, 100, 1], 2_000, 10.0),

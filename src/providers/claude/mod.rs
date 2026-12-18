@@ -3,6 +3,7 @@
 pub mod account;
 pub mod connect;
 pub mod statusline;
+pub mod transcript;
 pub mod usage;
 
 use std::time::SystemTime;
