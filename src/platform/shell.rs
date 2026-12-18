@@ -388,6 +388,17 @@ fn level(on_top: bool) -> WindowLevel {
 }
 
 /// Moves `pos` so a window of `size` lies on the monitor, if it can.
+/// `scale`, or less so `height` logical px fit in `screen` physical px with room
+/// for a taskbar or Dock. Never below 60 % of `scale`.
+fn fit_scale(scale: f32, height: f32, screen: f32, device: f32) -> f32 {
+    let room = screen - 56.0 * device;
+    if height * scale <= room {
+        scale
+    } else {
+        (room / height).max(scale * 0.6)
+    }
+}
+
 fn clamp_to(monitor: Option<&MonitorHandle>, pos: PhysicalPosition<i32>, size: (u32, u32)) -> PhysicalPosition<i32> {
     let Some(m) = monitor else { return pos };
     let (mp, ms) = (m.position(), m.size());
@@ -452,7 +463,21 @@ impl Shell {
             .unwrap_or(1.0);
         match kind {
             Kind::Settings => device,
-            _ => device * self.settings.ui_scale,
+            Kind::Widget => {
+                let h = self.widget.as_ref().and_then(|s| s.scene.as_ref()).map(|s| s.height);
+                self.fit_widget(device * self.settings.ui_scale, h)
+            }
+            Kind::Menu => device * self.settings.ui_scale,
+        }
+    }
+
+    /// The widget's scale, made smaller when a panel that tall would not fit on its
+    /// screen (a Large size on a short display, with a session list open).
+    fn fit_widget(&self, scale: f32, scene_height: Option<f32>) -> f32 {
+        let monitor = self.widget.as_ref().and_then(|s| s.window.current_monitor());
+        match (monitor, scene_height) {
+            (Some(m), Some(h)) if h > 0.0 => fit_scale(scale, h, m.size().height as f32, m.scale_factor() as f32),
+            _ => scale,
         }
     }
 
@@ -578,7 +603,8 @@ impl Shell {
             }
             return;
         }
-        let scale = self.scale(Kind::Widget);
+        let base = s.window.scale_factor() as f32 * self.settings.ui_scale;
+        let scale = self.fit_widget(base, Some(scene.height));
         let window = &s.window;
         let mut pos = window.outer_position().unwrap_or_default();
         let monitor = window.current_monitor();
@@ -1798,6 +1824,17 @@ impl ApplicationHandler<UserEvent> for Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tall_panel_shrinks_to_fit_the_screen() {
+        // 1366×768 at 125 %, size Large: a 700 px panel does not fit at 1.5.
+        let s = fit_scale(1.5, 700.0, 768.0, 1.25);
+        assert!(s < 1.5 && 700.0 * s <= 768.0 - 70.0 + 0.01, "{s}");
+        // It fits: unchanged.
+        assert_eq!(fit_scale(1.0, 600.0, 1080.0, 1.0), 1.0);
+        // Never below 60 %.
+        assert_eq!(fit_scale(2.0, 5000.0, 1080.0, 1.0), 1.2);
+    }
 
     #[test]
     fn resizing_keeps_the_corner_nearest_the_screen_edges() {

@@ -85,6 +85,9 @@ pub struct StatusLineInput {
     pub model: Option<Model>,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Set with `--name`, `/rename`, or Claude Code's own title for the session.
+    #[serde(default)]
+    pub session_name: Option<String>,
     #[serde(default)]
     pub context_window: Option<ContextWindow>,
 }
@@ -111,6 +114,9 @@ pub struct ContextWindow {
 pub struct ContextRecord {
     pub format: u32,
     pub updated_at: i64,
+    /// The session's name, when it has one.
+    #[serde(default)]
+    pub name: Option<String>,
     pub model: Option<String>,
     pub used_percentage: f64,
     pub used_tokens: u64,
@@ -120,19 +126,23 @@ pub struct ContextRecord {
 }
 
 impl ContextRecord {
-    pub fn usage(&self) -> crate::core::state::ContextUsage {
-        crate::core::state::ContextUsage {
+    /// `None` until the session's first reply (and right after `/compact`).
+    pub fn usage(&self) -> Option<crate::core::state::ContextUsage> {
+        if self.window_tokens == 0 || self.used_tokens == 0 {
+            return None;
+        }
+        Some(crate::core::state::ContextUsage {
             model: self.model.clone(),
             used_percentage: self.used_percentage,
             used_tokens: self.used_tokens,
             window_tokens: self.window_tokens,
             updated_at: self.updated_at,
-        }
+        })
     }
 }
 
-/// The context record for this payload, when it has a session ID and a window size.
-/// Before the first reply Claude Code sends nulls and zeros: no record then.
+/// The record for this payload's session, when it has a session ID. Before the
+/// first reply Claude Code sends nulls and zeros: the context is left empty then.
 pub fn context_from_input(input: &StatusLineInput, now: i64, pids: Vec<u32>) -> Option<(String, ContextRecord)> {
     let id: String = input
         .session_id
@@ -141,21 +151,35 @@ pub fn context_from_input(input: &StatusLineInput, now: i64, pids: Vec<u32>) -> 
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(64)
         .collect();
-    let cw = input.context_window.as_ref()?;
-    let window = cw.context_window_size.filter(|w| *w > 0)?;
-    let used = cw.total_input_tokens.unwrap_or(0);
-    if id.is_empty() || used == 0 {
+    if id.is_empty() {
         return None;
     }
-    let pct = cw
-        .used_percentage
-        .unwrap_or(used as f64 * 100.0 / window as f64)
-        .clamp(0.0, 100.0);
+    let cw = input.context_window.as_ref();
+    let window = cw.and_then(|c| c.context_window_size).unwrap_or(0);
+    let used = if window > 0 {
+        cw.and_then(|c| c.total_input_tokens).unwrap_or(0)
+    } else {
+        0
+    };
+    let pct = if used > 0 {
+        cw.and_then(|c| c.used_percentage)
+            .unwrap_or(used as f64 * 100.0 / window as f64)
+            .clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let name = input
+        .session_name
+        .as_deref()
+        .map(|n| n.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|n| !n.is_empty())
+        .map(|n| n.chars().take(80).collect());
     Some((
         id,
         ContextRecord {
             format: 1,
             updated_at: now,
+            name,
             model: input.model.as_ref().and_then(|m| m.display_name.clone()),
             used_percentage: pct,
             used_tokens: used,
@@ -282,8 +306,7 @@ pub fn run(data_dir: &Path, args: &[String]) -> i32 {
     {
         let _ = crate::storage::settings::write_atomic(&data_dir.join(USAGE_FILE), &json);
     }
-    if input.context_window.is_some()
-        && let Some((id, record)) = context_from_input(&input, now_secs(), ancestor_pids())
+    if let Some((id, record)) = context_from_input(&input, now_secs(), ancestor_pids())
         && let Ok(json) = serde_json::to_vec(&record)
     {
         let dir = data_dir.join(CONTEXT_DIR);
@@ -443,6 +466,8 @@ mod tests {
         assert_eq!((rec.used_tokens, rec.window_tokens), (322_500, 400_000));
         assert_eq!(rec.model.as_deref(), Some("Opus"));
         assert!(!serde_json::to_string(&rec).unwrap().contains("secret"));
+        assert_eq!(rec.name, None);
+        assert!(rec.usage().is_some());
 
         // Null percentage early on: computed from the tokens.
         let input: StatusLineInput = serde_json::from_str(
@@ -450,12 +475,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(context_from_input(&input, 0, vec![]).unwrap().1.used_percentage, 25.0);
-        // Before the first reply: zeros, no record.
+        // Before the first reply: zeros. The name is kept, the context is empty.
         let input: StatusLineInput = serde_json::from_str(
-            r#"{"session_id":"s","context_window":{"total_input_tokens":0,"context_window_size":200000,"current_usage":null}}"#,
+            r#"{"session_id":"s","session_name":"  Fix   the\nlogin bug ","context_window":{"total_input_tokens":0,"context_window_size":200000,"current_usage":null}}"#,
         )
         .unwrap();
-        assert!(context_from_input(&input, 0, vec![]).is_none());
+        let (_, rec) = context_from_input(&input, 0, vec![]).unwrap();
+        assert_eq!(rec.name.as_deref(), Some("Fix the login bug"));
+        assert!(rec.usage().is_none());
+        let input: StatusLineInput = serde_json::from_str(r#"{"model":{"display_name":"Opus"}}"#).unwrap();
+        assert!(context_from_input(&input, 0, vec![]).is_none(), "no session ID");
     }
 
     #[test]
@@ -466,6 +495,7 @@ mod tests {
         let rec = |at| ContextRecord {
             format: 1,
             updated_at: at,
+            name: None,
             model: None,
             used_percentage: 10.0,
             used_tokens: 1,

@@ -208,17 +208,21 @@ impl Monitor {
             let mut sessions: Vec<Session> = roots
                 .iter()
                 .filter_map(|pid| table.get(*pid))
-                .map(|p| Session {
-                    pid: p.pid,
-                    start_time: p.start_time,
-                    cwd: dirs.get(&p.pid).cloned(),
-                    host: table.host_of(p.pid),
-                    stop: stop_state(&self.stops, p.pid),
-                    context: if is_claude {
+                .map(|p| {
+                    let rec = if is_claude {
                         context_of(&contexts, p.pid, p.start_time)
                     } else {
                         None
-                    },
+                    };
+                    Session {
+                        pid: p.pid,
+                        start_time: p.start_time,
+                        cwd: dirs.get(&p.pid).cloned(),
+                        host: table.host_of(p.pid),
+                        stop: stop_state(&self.stops, p.pid),
+                        name: rec.and_then(|r| r.name.clone()),
+                        context: rec.and_then(|r| r.usage()),
+                    }
                 })
                 .collect();
             sessions.sort_by_key(|s| (s.start_time, s.pid));
@@ -420,18 +424,17 @@ fn now_unix() -> i64 {
     crate::providers::claude::statusline::now_secs()
 }
 
-/// The newest context record written from inside this session. The process
-/// must have started before the record, so a reused PID never matches.
+/// The newest record written from inside this session. The process must have
+/// started before the record, so a reused PID never matches.
 fn context_of(
     records: &[crate::providers::claude::statusline::ContextRecord],
     pid: u32,
     start_time: u64,
-) -> Option<crate::core::state::ContextUsage> {
+) -> Option<&crate::providers::claude::statusline::ContextRecord> {
     records
         .iter()
         .filter(|r| r.pids.contains(&pid) && r.updated_at + 5 >= start_time as i64)
         .max_by_key(|r| r.updated_at)
-        .map(|r| r.usage())
 }
 
 /// One process scan, as JSON: sessions per provider (each with the terminal or
@@ -479,9 +482,10 @@ mod tests {
     #[test]
     fn context_goes_to_the_session_above_the_bridge() {
         use crate::providers::claude::statusline::ContextRecord;
-        let rec = |pids: Vec<u32>, at, pct| ContextRecord {
+        let rec = |pids: Vec<u32>, at, pct: f64| ContextRecord {
             format: 1,
             updated_at: at,
+            name: None,
             model: None,
             used_percentage: pct,
             used_tokens: 1,

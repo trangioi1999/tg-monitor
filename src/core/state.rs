@@ -71,6 +71,8 @@ pub struct Session {
     /// The terminal or editor it runs in ("Windows Terminal", "VS Code").
     pub host: Option<String>,
     pub stop: StopState,
+    /// The session's own name (Claude Code: `--name`, `/rename` or its title).
+    pub name: Option<String>,
     /// How full its context window is, from Claude Code's status line (Claude only).
     pub context: Option<ContextUsage>,
 }

@@ -92,7 +92,8 @@ packaging/macos/bundle.sh target/release/tg-monitor dist/TG-Monitor.app
 
 - **Click** the pill to expand it. Click **–** in the panel header (or press **Ctrl+M**) to collapse it again.
 - **Hover** the pill to see a small card with the limits of every agent.
-- Click **N sessions running ›** on an agent's row to list its sessions: the project folder,
+- Click **N sessions running ›** on an agent's row to list its sessions: the session's name
+  (Claude Code: set with `--name` or `/rename`, or its own title), else the project folder,
   the terminal or editor it runs in (Windows Terminal, VS Code, iTerm…), its folder and how
   long it has run. Hover a session for **Open folder** and **Stop**.
   - **Stop** asks first, in the same line. Windows ends the session and every process it
@@ -161,8 +162,8 @@ the widget shows Unavailable instead of guessing.
   path-like script arguments, so it can tell `@anthropic-ai/claude-code` from other scripts.
   It never captures prompts or other arguments, and never reads source files.
 - No passwords or tokens are stored or logged.
-- For each Claude session the status line bridge keeps only the context numbers (tokens used,
-  window size, percentage), the model name and the process IDs above it, in
+- For each Claude session the status line bridge keeps only its name, the context numbers
+  (tokens used, window size, percentage), the model name and the process IDs above it, in
   `claude-sessions/` in the app data folder. Files older than 7 days are deleted.
 
 ## Troubleshooting

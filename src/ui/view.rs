@@ -107,10 +107,13 @@ pub enum SessionRowState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionView {
     pub pid: u32,
-    /// The project folder's name ("tg-monitor"), numbered when two share it.
+    /// The session's name, else its project folder ("tg-monitor", numbered when two share it).
     pub title: String,
-    /// Where it runs and the folder: "Windows Terminal · ~/code/tg-monitor".
+    /// Where it runs and the folder: "Windows Terminal · ~/code/tg-monitor",
+    /// or for a named session "tg-monitor · Windows Terminal".
     pub detail: String,
+    /// The project folder's name, for the context card.
+    pub project: String,
     /// How long it has run: "42m", "2h 5m".
     pub uptime: String,
     pub state: SessionRowState,
@@ -462,21 +465,43 @@ pub fn sessions_for(p: &ProviderStatus, now: SystemTime, home: Option<&Path>) ->
     p.sessions
         .iter()
         .map(|s| {
-            let base = session_title(s, home);
-            let n = seen.iter().filter(|t| **t == base).count();
-            seen.push(base.clone());
-            let title = if n > 0 { format!("{base} #{}", n + 1) } else { base };
-            let folder = s.cwd.as_deref().map(|c| display_path(c, home));
-            let detail = match (s.host.as_deref(), folder) {
-                (Some(h), Some(f)) => format!("{h} · {f}"),
-                (Some(h), None) => h.to_owned(),
-                (None, Some(f)) => f,
-                (None, None) => format!("PID {}", s.pid),
+            let folder_title = session_title(s, home);
+            let project = folder_title.clone();
+            let (title, detail) = match &s.name {
+                // A named session: its name, then the project folder and where it runs.
+                Some(name) => {
+                    let detail = match s.host.as_deref() {
+                        Some(h) if s.cwd.is_some() => format!("{folder_title} · {h}"),
+                        Some(h) => h.to_owned(),
+                        None if s.cwd.is_some() => folder_title,
+                        None => format!("PID {}", s.pid),
+                    };
+                    (name.clone(), detail)
+                }
+                // Unnamed: the folder (numbered when two share it), then where it runs and the path.
+                None => {
+                    let n = seen.iter().filter(|t| **t == folder_title).count();
+                    seen.push(folder_title.clone());
+                    let title = if n > 0 {
+                        format!("{folder_title} #{}", n + 1)
+                    } else {
+                        folder_title
+                    };
+                    let folder = s.cwd.as_deref().map(|c| display_path(c, home));
+                    let detail = match (s.host.as_deref(), folder) {
+                        (Some(h), Some(f)) => format!("{h} · {f}"),
+                        (Some(h), None) => h.to_owned(),
+                        (None, Some(f)) => f,
+                        (None, None) => format!("PID {}", s.pid),
+                    };
+                    (title, detail)
+                }
             };
             SessionView {
                 pid: s.pid,
                 title,
                 detail,
+                project,
                 uptime: s
                     .started()
                     .map(|t| format_countdown(now.duration_since(t).unwrap_or_default()))
@@ -1012,6 +1037,7 @@ mod tests {
                 cwd: Some(home.join("code/tg-monitor")),
                 host: Some("Windows Terminal".into()),
                 stop: StopState::Running,
+                name: None,
                 context: None,
             },
             Session {
@@ -1020,6 +1046,7 @@ mod tests {
                 cwd: Some(PathBuf::from("/srv/tg-monitor")),
                 host: None,
                 stop: StopState::Stopping,
+                name: None,
                 context: None,
             },
             Session {
@@ -1028,6 +1055,7 @@ mod tests {
                 cwd: None,
                 host: Some("VS Code".into()),
                 stop: StopState::Failed("No permission.".into()),
+                name: None,
                 context: None,
             },
             Session {
@@ -1036,6 +1064,7 @@ mod tests {
                 cwd: Some(home.clone()),
                 host: None,
                 stop: StopState::Running,
+                name: None,
                 context: None,
             },
         ];
@@ -1100,6 +1129,7 @@ mod tests {
                 cwd: None,
                 host: None,
                 stop: StopState::Running,
+                name: None,
                 context: None,
             }];
             p
@@ -1109,5 +1139,16 @@ mod tests {
             Some(ContextRing::Waiting)
         );
         assert_eq!(sessions_for(&mk(ProviderId::Kiro), now, None)[0].context, None);
+
+        // A named session shows its name, then the folder and the host.
+        let mut p = mk(ProviderId::Claude);
+        p.sessions[0].name = Some("Fix login bug".into());
+        p.sessions[0].cwd = Some("/w/tg-monitor".into());
+        p.sessions[0].host = Some("VS Code".into());
+        let v = &sessions_for(&p, now, None)[0];
+        assert_eq!(
+            (v.title.as_str(), v.detail.as_str()),
+            ("Fix login bug", "tg-monitor · VS Code")
+        );
     }
 }

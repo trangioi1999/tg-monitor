@@ -272,7 +272,7 @@ fn row(c: &mut Canvas, r: &RowView, st: &WidgetState, x0: f32, y: f32, w: f32) -
 
     let mut yy = ct + if r.ring.is_some() { 44.0 } else { 36.0 };
     if listable && st.sessions_open(r.id) {
-        yy = session_list(c, &r.sessions, st, tx - 6.0, right, yy + 8.0) + 2.0;
+        yy = session_list(c, r.id, &r.sessions, st, x0 + PAD_X, right, yy + 10.0) + 2.0;
     }
     if !r.meters.is_empty() {
         yy = meter_grid(c, &r.meters, brand.accent, tx, right, yy + 10.0);
@@ -371,7 +371,10 @@ fn plain_button(c: &mut Canvas, right: f32, y: f32, label: &str, hit: Hit) -> Re
 }
 
 /// One session line. Returns its height.
-fn session_line(c: &mut Canvas, s: &SessionView, st: &WidgetState, x: f32, right: f32, y: f32) -> f32 {
+/// Height of a running session's line.
+const SESSION_ROW_H: f32 = 48.0;
+
+fn session_line(c: &mut Canvas, id: ProviderId, s: &SessionView, st: &WidgetState, x: f32, right: f32, y: f32) -> f32 {
     let pal = c.pal;
     let w = right - x;
     if st.confirm == Some(s.pid) && s.state == SessionRowState::Running {
@@ -411,22 +414,23 @@ fn session_line(c: &mut Canvas, s: &SessionView, st: &WidgetState, x: f32, right
     }
     match &s.state {
         SessionRowState::Stopping => {
-            c.icon(IconKind::Refresh, Rect::new(x + 8.0, y + 11.0, 12.0, 12.0), pal.sub);
+            // Lined up with the rings and titles of running lines.
+            c.icon(IconKind::Refresh, Rect::new(x + 16.0, y + 11.0, 12.0, 12.0), pal.sub);
             c.text_fit(
-                x + 26.0,
+                x + 46.0,
                 y + 21.0,
                 11.5,
                 Weight::Regular,
                 pal.sub,
                 format!("Stopping {}…", s.title),
-                w - 34.0,
+                w - 54.0,
             );
             34.0
         }
         SessionRowState::Failed(why) => {
-            c.icon(IconKind::Alert, Rect::new(x + 8.0, y + 9.0, 14.0, 14.0), pal.amber);
+            c.icon(IconKind::Alert, Rect::new(x + 15.0, y + 9.0, 14.0, 14.0), pal.amber);
             let retry = plain_button(c, right - 6.0, y + 6.0, "Retry", Hit::SessionConfirm(s.pid));
-            let tx = x + 30.0;
+            let tx = x + 46.0;
             let text_w = retry.x - 8.0 - tx;
             c.text_fit(
                 tx,
@@ -441,84 +445,99 @@ fn session_line(c: &mut Canvas, s: &SessionView, st: &WidgetState, x: f32, right
             (bottom + 7.0 - y).max(40.0)
         }
         SessionRowState::Running => {
-            let h = 38.0;
+            let h = SESSION_ROW_H;
             let row_hits = [
                 Hit::SessionRow(s.pid),
                 Hit::SessionFolder(s.pid),
                 Hit::SessionStop(s.pid),
                 Hit::SessionContext(s.pid),
             ];
-            let hovered = c.hover.is_some_and(|h| row_hits.contains(&h));
+            let hovered = c.hover.is_some_and(|h| row_hits.contains(&h)) || st.context == Some(s.pid);
             if hovered {
-                c.fill(Rect::new(x + 2.0, y + 2.0, w - 4.0, h - 4.0), 6.0, pal.hover);
+                c.fill(Rect::new(x, y, w, h), 8.0, pal.hover);
             }
-            // Buttons first: hit testing takes the first match, so they win over the line.
-            let mut text_right = right - 8.0;
-            let stop = Rect::new(right - 6.0 - 26.0, y + 6.0, 26.0, 26.0);
-            let folder = Rect::new(stop.x - 2.0 - 26.0, stop.y, 26.0, 26.0);
+            // Leading badge: the context ring for Claude, else the agent's mark.
+            let lead = Rect::new(x + 6.0, y + (h - 32.0) / 2.0, 32.0, 32.0);
+            match &s.context {
+                Some(ring) => context_ring(c, ring, s.pid, st, lead.x, lead.y),
+                None => {
+                    let (cx, cy) = (lead.x + 16.0, lead.y + 16.0);
+                    c.dot(
+                        cx,
+                        cy,
+                        13.0,
+                        pal.brand(id).accent.with_alpha(if pal.dark { 40 } else { 28 }),
+                    );
+                    c.icon(
+                        IconKind::Provider(id),
+                        Rect::new(cx - 8.0, cy - 8.0, 16.0, 16.0),
+                        pal.brand(id).accent,
+                    );
+                }
+            }
+            let tx = lead.right() + 8.0;
+
+            // Right side: how long it has run; on hover, Open folder and Stop in its place.
+            // Buttons are hit first, so they win over the line.
+            let stop = Rect::new(right - 6.0 - 28.0, y + (h - 28.0) / 2.0, 28.0, 28.0);
+            let folder = Rect::new(stop.x - 4.0 - 28.0, stop.y, 28.0, 28.0);
+            let uptime_w = c.width(&s.uptime, 11.0, Weight::Semibold);
+            let reserve = if hovered {
+                right - if s.has_folder { folder.x } else { stop.x } + 6.0
+            } else if s.uptime.is_empty() {
+                10.0
+            } else {
+                uptime_w + 22.0
+            };
             if hovered {
                 let stop_hover = c.hovered(Hit::SessionStop(s.pid));
                 if stop_hover {
-                    c.fill(stop, 6.0, DANGER.with_alpha(50));
+                    c.fill(stop, 7.0, DANGER.with_alpha(if pal.dark { 60 } else { 34 }));
+                } else {
+                    c.fill(stop, 7.0, pal.btn);
                 }
-                let stop_color = if stop_hover { DANGER } else { pal.gear };
                 c.icon(
                     IconKind::Stop,
-                    Rect::new(stop.x + 6.0, stop.y + 6.0, 14.0, 14.0),
-                    stop_color,
+                    Rect::new(stop.x + 7.0, stop.y + 7.0, 14.0, 14.0),
+                    if stop_hover { DANGER } else { pal.sub },
                 );
                 if s.has_folder {
-                    if c.hovered(Hit::SessionFolder(s.pid)) {
-                        c.fill(folder, 6.0, pal.hover);
-                    }
+                    let fh = c.hovered(Hit::SessionFolder(s.pid));
+                    c.fill(folder, 7.0, if fh { pal.hover } else { pal.btn });
                     c.icon(
                         IconKind::Folder,
-                        Rect::new(folder.x + 6.0, folder.y + 6.0, 14.0, 14.0),
-                        pal.gear,
+                        Rect::new(folder.x + 7.0, folder.y + 7.0, 14.0, 14.0),
+                        if fh { pal.text } else { pal.sub },
                     );
                 }
-                text_right = if s.has_folder { folder.x - 4.0 } else { stop.x - 4.0 };
+            } else if !s.uptime.is_empty() {
+                // A soft chip: "42m".
+                let chip = Rect::new(
+                    right - 8.0 - uptime_w - 14.0,
+                    y + (h - 20.0) / 2.0,
+                    uptime_w + 14.0,
+                    20.0,
+                );
+                c.fill(chip, 10.0, pal.btn);
+                c.text(
+                    chip.x + 7.0,
+                    chip.y + 14.0,
+                    11.0,
+                    Weight::Semibold,
+                    pal.sub,
+                    s.uptime.clone(),
+                    Align::Left,
+                );
             }
             c.hit(stop, Hit::SessionStop(s.pid));
             if s.has_folder {
                 c.hit(folder, Hit::SessionFolder(s.pid));
             }
-            let tx = match &s.context {
-                Some(ring) => {
-                    context_ring(c, ring, s.pid, st, x + 4.0, y + 3.0);
-                    x + 40.0
-                }
-                None => x + 8.0,
-            };
             c.hit(Rect::new(x, y, w, h), Hit::SessionRow(s.pid));
-            let uptime_w = c.width(&s.uptime, 11.0, Weight::Regular);
-            c.text(
-                text_right,
-                y + 16.0,
-                11.0,
-                Weight::Regular,
-                pal.faint,
-                s.uptime.clone(),
-                Align::Right,
-            );
-            c.text_fit(
-                tx,
-                y + 16.0,
-                12.0,
-                Weight::Semibold,
-                pal.text,
-                s.title.clone(),
-                text_right - uptime_w - 8.0 - tx,
-            );
-            c.text_fit(
-                tx,
-                y + 30.0,
-                10.5,
-                Weight::Regular,
-                pal.sub,
-                s.detail.clone(),
-                text_right - tx,
-            );
+
+            let text_w = right - reserve - tx;
+            c.text_fit(tx, y + 20.0, 12.5, Weight::Semibold, pal.text, s.title.clone(), text_w);
+            c.text_fit(tx, y + 36.0, 11.0, Weight::Regular, pal.sub, s.detail.clone(), text_w);
             h
         }
     }
@@ -540,22 +559,25 @@ fn context_ring(c: &mut Canvas, ring: &ContextRing, pid: u32, st: &WidgetState, 
     let r = Rect::new(x, y, 32.0, 32.0);
     let (cx, cy) = (x + 16.0, y + 16.0);
     if c.hovered(Hit::SessionContext(pid)) || st.context == Some(pid) {
-        c.fill(r, 16.0, pal.hover);
+        c.dot(cx, cy, 16.0, pal.btn);
     }
     match ring {
         ContextRing::Known(v) => {
-            c.ring(cx, cy, 11.0, 2.5, v.fraction, level_color(pal, v.level));
+            c.ring(cx, cy, 12.5, 3.0, v.fraction, level_color(pal, v.level));
             c.text(
                 cx,
-                cy + 3.2,
-                8.5,
-                Weight::Semibold,
+                cy + 3.4,
+                9.5,
+                Weight::Bold,
                 pal.text,
                 v.label.clone(),
                 Align::Center,
             );
         }
-        ContextRing::Waiting => c.dashed_ring(cx, cy, 11.0, 1.5, pal.faint),
+        ContextRing::Waiting => {
+            c.dashed_ring(cx, cy, 12.5, 1.5, pal.faint);
+            c.text(cx, cy + 3.4, 9.5, Weight::Semibold, pal.faint, "–", Align::Center);
+        }
     }
     c.hit(r, Hit::SessionContext(pid));
 }
@@ -621,7 +643,7 @@ fn context_card(c: &mut Canvas, vm: &ViewModel, st: &WidgetState, top: f32, bott
                 );
                 k.bar(Rect::new(l, y0 + 57.0, inner, 5.0), v.fraction, color);
                 let mut y = y0 + 66.0;
-                for (label, value) in [("Free", &v.free), ("Project", &s.title), ("Updated", &v.updated)] {
+                for (label, value) in [("Free", &v.free), ("Project", &s.project), ("Updated", &v.updated)] {
                     y += 18.0;
                     k.text(l, y, 11.0, Weight::Regular, pal.sub, label, Align::Left);
                     let vw = k.width(value, 11.0, Weight::Semibold).min(inner - 64.0);
@@ -652,18 +674,40 @@ fn context_card(c: &mut Canvas, vm: &ViewModel, st: &WidgetState, top: f32, bott
     c.hits.insert(0, (card, Hit::SessionContext(pid)));
 }
 
-/// The session list under a provider's status line. Returns the y below it.
-fn session_list(c: &mut Canvas, sessions: &[SessionView], st: &WidgetState, x: f32, right: f32, y: f32) -> f32 {
+/// The session list under a provider's status line: a soft card with one line
+/// per session and hairlines between them. Returns the y below it.
+fn session_list(
+    c: &mut Canvas,
+    id: ProviderId,
+    sessions: &[SessionView],
+    st: &WidgetState,
+    x: f32,
+    right: f32,
+    y: f32,
+) -> f32 {
     let pal = c.pal;
     let mut inner = Canvas::new(pal, c.m, c.hover);
-    let mut yy = y + 3.0;
-    for s in sessions {
-        yy += session_line(&mut inner, s, st, x + 3.0, right - 3.0, yy);
+    let mut yy = y + 4.0;
+    // No hairline next to a highlighted line.
+    let lit = |s: &SessionView| {
+        st.context == Some(s.pid)
+            || st.confirm == Some(s.pid)
+            || matches!(
+                c.hover,
+                Some(Hit::SessionRow(p) | Hit::SessionFolder(p) | Hit::SessionStop(p) | Hit::SessionContext(p))
+                    if p == s.pid
+            )
+    };
+    for (i, s) in sessions.iter().enumerate() {
+        if i > 0 && !lit(s) && !lit(&sessions[i - 1]) {
+            inner.rule(x + 50.0, right - 12.0, yy);
+        }
+        yy += session_line(&mut inner, id, s, st, x + 4.0, right - 4.0, yy);
     }
-    let h = yy + 3.0 - y;
+    let h = yy + 4.0 - y;
     let bg = Rect::new(x, y, right - x, h);
-    c.fill(bg, 9.0, pal.footer);
-    c.stroke(bg, 9.0, pal.rule, 1.0);
+    c.fill(bg, 12.0, pal.footer);
+    c.stroke(bg, 12.0, pal.rule, 1.0);
     c.items.append(&mut inner.items);
     c.hits.append(&mut inner.hits);
     y + h
@@ -1189,6 +1233,7 @@ mod tests {
             cwd: Some(std::path::PathBuf::from(format!("/work/project-{pid}"))),
             host: Some("Windows Terminal".into()),
             stop,
+            name: None,
             context: None,
         };
         claude.sessions = vec![

@@ -47,6 +47,7 @@ fn demo_snapshot(now: SystemTime) -> Snapshot {
         cwd: Some(home.join("code").join(dir)),
         host: Some(host.into()),
         stop: StopState::Running,
+        name: None,
         context: None,
     };
     let mut snap = Snapshot {
@@ -151,6 +152,7 @@ fn demo_snapshot(now: SystemTime) -> Snapshot {
     };
     snap.providers[0].sessions[0].context = Some(ctx("Sonnet", 34.0, 68_000, 200_000, 1));
     snap.providers[0].sessions[1].context = Some(ctx("Opus", 81.0, 322_500, 400_000, 2));
+    snap.providers[0].sessions[1].name = Some("Session list and context rings".into());
     snap.providers[1].sessions = vec![session(9120, 72, "api-gateway", "PowerShell")];
     snap.providers[2].sessions = vec![session(7781, 15, "mobile-app", "Antigravity")];
     snap
