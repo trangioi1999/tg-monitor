@@ -56,10 +56,45 @@ fn command_path(exe: &Path) -> String {
     full.replace('\\', "/")
 }
 
-/// A bridge command of this app, under its current or its former name (`ai-monitor`).
-fn is_bridge_command(command: &str) -> bool {
+/// A bridge command of this app, under its current or its former name (`ai-monitor`),
+/// also in the short (8.3) form Windows gives a path with spaces
+/// (`.../TGMONI~1/TG-MON~1.EXE statusline`), or naming this very executable.
+pub fn is_bridge_command(command: &str) -> bool {
     let c = command.to_ascii_lowercase();
-    (c.contains("tg-monitor") || c.contains("ai-monitor")) && c.contains("statusline")
+    if !c.contains("statusline") {
+        return false;
+    }
+    if ["tg-monitor", "ai-monitor", "tg-mon~", "ai-mon~", "tgmoni~"]
+        .iter()
+        .any(|n| c.contains(n))
+    {
+        return true;
+    }
+    // The program part, quoted or bare, is this executable under another spelling.
+    let t = command.trim();
+    let program = match t.strip_prefix('"') {
+        Some(rest) => rest.split('"').next(),
+        None => t.split_whitespace().next(),
+    };
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    match (program, std::env::current_exe()) {
+        (Some(p), Ok(exe)) => same(Path::new(p), &exe),
+        _ => false,
+    }
+}
+
+/// The chain file must hold the user's own command. One holding a bridge of this
+/// app would make every bridge run start another, without end: it is removed.
+/// Returns whether it was.
+pub fn drop_bridge_chain(data_dir: &Path) -> bool {
+    let chain = data_dir.join(CHAIN_FILE);
+    match std::fs::read_to_string(&chain) {
+        Ok(c) if is_bridge_command(&c) => std::fs::remove_file(&chain).is_ok(),
+        _ => false,
+    }
 }
 
 fn current_command(settings: &Value) -> Option<&str> {
@@ -138,6 +173,7 @@ pub fn connect(settings_file: &Path, exe: &Path, data_dir: &Path) -> Result<(), 
         }
         None => {}
     }
+    drop_bridge_chain(data_dir);
     let mut line = match map.remove("statusLine") {
         Some(Value::Object(obj)) => obj,
         _ => Map::new(),
@@ -153,6 +189,7 @@ pub fn connect(settings_file: &Path, exe: &Path, data_dir: &Path) -> Result<(), 
 /// The user connected once already; only the path in that same command changes.
 /// Returns whether the file was changed.
 pub fn repoint(settings_file: &Path, exe: &Path, data_dir: &Path) -> Result<bool, String> {
+    drop_bridge_chain(data_dir);
     if !is_connected(settings_file) || is_connected_to(settings_file, exe) {
         return Ok(false);
     }
@@ -191,6 +228,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn short_windows_paths_are_bridges() {
+        assert!(is_bridge_command(
+            "C:/Users/me/AppData/Local/Programs/TGMONI~1/TG-MON~1.EXE statusline"
+        ));
+        assert!(is_bridge_command(
+            "\"C:/Program Files/TG Monitor/tg-monitor.exe\" statusline"
+        ));
+        assert!(!is_bridge_command("bash ~/.claude/statusline.sh"));
+        assert!(!is_bridge_command("C:/Tools/TG-MON~1.EXE --scan"));
+    }
+
+    #[test]
+    fn a_chain_to_a_bridge_is_dropped() {
+        let dir = temp("chainloop");
+        let file = dir.join("settings.json");
+        let chain = dir.join(CHAIN_FILE);
+        // Connected from a copy whose short path was not seen as a bridge: the
+        // installed copy's bridge ended up in the chain file.
+        std::fs::write(
+            &chain,
+            "C:/Users/me/AppData/Local/Programs/TGMONI~1/TG-MON~1.EXE statusline",
+        )
+        .unwrap();
+        std::fs::write(
+            &file,
+            r#"{"statusLine":{"type":"command","command":"C:/Downloads/tg-monitor.exe statusline"}}"#,
+        )
+        .unwrap();
+        let exe = Path::new("C:/Users/me/AppData/Local/Programs/TGMonitor/tg-monitor.exe");
+        assert!(repoint(&file, exe, &dir).unwrap());
+        assert!(!chain.exists(), "a bridge is never chained");
+        // The user's own command stays.
+        std::fs::write(&chain, "bash ~/.claude/statusline.sh").unwrap();
+        assert!(!drop_bridge_chain(&dir));
+        assert!(chain.exists());
     }
 
     #[test]

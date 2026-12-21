@@ -645,7 +645,17 @@ pub fn run(data_dir: &Path, args: &[String]) -> i32 {
         .map(|i| args[i + 1..].join(" "))
         // Set up by Connect: the user's previous status line command, saved to a file.
         .or_else(|| std::fs::read_to_string(data_dir.join(super::connect::CHAIN_FILE)).ok())
-        .filter(|c| !c.trim().is_empty());
+        .filter(|c| !c.trim().is_empty())
+        // Run from a chained command: never chain again.
+        .filter(|_| std::env::var_os(IN_BRIDGE_ENV).is_none())
+        // A chain to a bridge of this app would start bridges without end.
+        .filter(|c| {
+            let loops = super::connect::is_bridge_command(c);
+            if loops {
+                super::connect::drop_bridge_chain(data_dir);
+            }
+            !loops
+        });
     let mut stdout = std::io::stdout().lock();
     match chain {
         Some(command) => match run_chained(&command, &raw) {
@@ -662,6 +672,9 @@ pub fn run(data_dir: &Path, args: &[String]) -> i32 {
     }
     0
 }
+
+/// Set for the chained command: a bridge started under it does not chain again.
+const IN_BRIDGE_ENV: &str = "TG_MONITOR_IN_BRIDGE";
 
 /// Runs the user's previous statusline command with the same stdin and returns its stdout.
 fn run_chained(command: &str, stdin: &[u8]) -> Option<Vec<u8>> {
@@ -686,6 +699,15 @@ fn run_chained(command: &str, stdin: &[u8]) -> Option<Vec<u8>> {
         c.args(["-c", command]);
         c
     };
+    cmd.env(IN_BRIDGE_ENV, "1");
+    // The bridge has no console (GUI subsystem): a console program it starts would
+    // open a window of its own each time.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
