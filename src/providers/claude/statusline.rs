@@ -95,6 +95,23 @@ pub struct StatusLineInput {
     /// The session's folder: where project settings are looked up.
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<Workspace>,
+    #[serde(default)]
+    pub cost: Option<Cost>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct Workspace {
+    #[serde(default)]
+    pub current_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct Cost {
+    /// How long the session has run.
+    #[serde(default)]
+    pub total_duration_ms: Option<u64>,
 }
 
 /// `effort` of the payload: the session's reasoning effort ("low" … "max").
@@ -387,60 +404,209 @@ pub fn record_from_input(input: &StatusLineInput, now: i64) -> Option<BridgeReco
     })
 }
 
-fn pct(w: &Option<RateWindow>) -> Option<String> {
-    w.as_ref().map(|w| format!("{:.0}%", w.used_percentage))
-}
-
-/// The default status line text (when no `--chain` command is given).
+/// The default status line text (when no `--chain` command is given), plain.
 pub fn default_status_text(input: &StatusLineInput) -> String {
-    status_text(input, None)
+    status_text(input, &Extras::default(), false)
 }
 
-/// The status line, with `compact_window` the auto-compact window set on the machine
-/// (see [`configured_compact_window`]): the context is then shown against it.
-pub fn status_text(input: &StatusLineInput, compact_window: Option<u64>) -> String {
-    let mut parts = Vec::new();
+/// What the status line shows that is not in Claude Code's payload.
+#[derive(Debug, Default)]
+pub struct Extras {
+    /// The auto-compact window set on the machine ([`configured_compact_window`]).
+    pub compact_window: Option<u64>,
+    /// The git branch of the session's folder ([`git_branch`]).
+    pub branch: Option<String>,
+}
+
+const BAR_CELLS: usize = 10;
+
+/// Wraps `text` in an ANSI style when `color` is on.
+fn paint(color: bool, style: &str, text: &str) -> String {
+    if color {
+        format!("\x1b[{style}m{text}\x1b[0m")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Green, then amber from 60%, red from 85%: the widget's thresholds.
+fn level_style(pct: f64) -> &'static str {
+    if pct >= 85.0 {
+        "31"
+    } else if pct >= 60.0 {
+        "33"
+    } else {
+        "32"
+    }
+}
+
+fn format_duration(ms: u64) -> String {
+    let s = ms / 1000;
+    if s >= 3600 {
+        format!("{}h {}m", s / 3600, s % 3600 / 60)
+    } else {
+        format!("{}m {}s", s / 60, s % 60)
+    }
+}
+
+/// The status line, on two lines:
+///
+/// ```text
+/// [Opus 5.5 - high] 📁 my-app | 🌿 feature/auth
+/// ██░░░░░░░░ 15% · 59.3K/400K | 5h 13% · 7d 54% | ⏱ 12m 3s
+/// ```
+///
+/// The context is shown against the auto-compact window set on the machine, else
+/// against the model's whole window. `color` adds ANSI colours, which Claude Code shows.
+pub fn status_text(input: &StatusLineInput, extras: &Extras, color: bool) -> String {
+    use crate::ui::view::format_tokens;
+    let sep = paint(color, "90", " | ");
+    let dot = paint(color, "90", " · ");
+
+    let mut head = Vec::new();
     let effort = input
         .effort
         .as_ref()
         .and_then(|e| e.level.as_deref())
         .map(str::trim)
         .filter(|l| !l.is_empty());
-    match (input.model.as_ref().and_then(|m| m.display_name.clone()), effort) {
-        (Some(name), Some(level)) => parts.push(format!("{name} - {level}")),
-        (Some(name), None) => parts.push(name),
-        (None, Some(level)) => parts.push(level.to_owned()),
-        (None, None) => {}
+    let model = match (input.model.as_ref().and_then(|m| m.display_name.clone()), effort) {
+        (Some(name), Some(level)) => Some(format!("{name} - {level}")),
+        (Some(name), None) => Some(name),
+        (None, Some(level)) => Some(level.to_owned()),
+        (None, None) => None,
+    };
+    let folder = input
+        .workspace
+        .as_ref()
+        .and_then(|w| w.current_dir.as_deref())
+        .or(input.cwd.as_deref())
+        .and_then(|d| Path::new(d).file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    let mut place = Vec::new();
+    if let Some(f) = folder {
+        place.push(format!("📁 {f}"));
     }
-    // This session's context, "ctx 322.5K/400K", once Claude has replied.
+    if let Some(b) = &extras.branch {
+        place.push(format!("🌿 {b}"));
+    }
+    if let Some(m) = model {
+        head.push(paint(color, "36", &format!("[{m}]")));
+    }
+    if !place.is_empty() {
+        head.push(place.join(&sep));
+    }
+
+    let mut body = Vec::new();
+    // This session's context, once Claude has replied.
     let (used, window) = context_tokens(input);
     if used > 0 {
-        use crate::ui::view::format_tokens;
         // Never above the model's own window, never below Claude Code's minimum.
-        match compact_window.map(|w| w.max(MIN_COMPACT_WINDOW).min(window)) {
-            Some(cw) => {
-                parts.push(format!("ctx {}/{}", format_tokens(used), format_tokens(cw)));
-                let p = auto_compact_percentage(input)
-                    .unwrap_or_else(|| (used as f64 * 100.0 / cw as f64).clamp(0.0, 100.0));
-                parts.push(format!("auto-compact {p:.0}%"));
-            }
-            None => {
-                parts.push(format!("ctx {}/{}", format_tokens(used), format_tokens(window)));
-                if let Some(p) = auto_compact_percentage(input) {
-                    parts.push(format!("auto-compact {p:.0}%"));
-                }
-            }
+        let configured = extras.compact_window.map(|w| w.max(MIN_COMPACT_WINDOW).min(window));
+        let of = configured.unwrap_or(window);
+        let p = (used as f64 * 100.0 / of as f64).clamp(0.0, 100.0);
+        let filled = ((p / 100.0 * BAR_CELLS as f64).round() as usize).min(BAR_CELLS);
+        let bar = if color {
+            format!(
+                "{}{}",
+                paint(color, level_style(p), &"█".repeat(filled)),
+                paint(color, "38;5;238", &"█".repeat(BAR_CELLS - filled))
+            )
+        } else {
+            format!("{}{}", "█".repeat(filled), "░".repeat(BAR_CELLS - filled))
+        };
+        let mut ctx = format!(
+            "{bar} {}{dot}{}/{}",
+            paint(color, level_style(p), &format!("{p:.0}%")),
+            format_tokens(used),
+            format_tokens(of)
+        );
+        // No window set here, but Claude Code says how far auto-compact is.
+        if configured.is_none()
+            && let Some(ac) = auto_compact_percentage(input)
+        {
+            ctx.push_str(&format!(
+                "{dot}auto-compact {}",
+                paint(color, level_style(ac), &format!("{ac:.0}%"))
+            ));
         }
+        body.push(ctx);
     }
     if let Some(l) = &input.rate_limits {
-        if let Some(p) = pct(&l.five_hour) {
-            parts.push(format!("5h {p}"));
-        }
-        if let Some(p) = pct(&l.seven_day) {
-            parts.push(format!("7d {p}"));
+        let limits: Vec<String> = [("5h", &l.five_hour), ("7d", &l.seven_day)]
+            .into_iter()
+            .filter_map(|(name, w)| {
+                let w = w.as_ref()?;
+                Some(format!(
+                    "{name} {}",
+                    paint(
+                        color,
+                        level_style(w.used_percentage),
+                        &format!("{:.0}%", w.used_percentage)
+                    )
+                ))
+            })
+            .collect();
+        if !limits.is_empty() {
+            body.push(limits.join(&dot));
         }
     }
-    parts.join(" · ")
+    if let Some(ms) = input
+        .cost
+        .as_ref()
+        .and_then(|c| c.total_duration_ms)
+        .filter(|ms| *ms > 0)
+    {
+        body.push(paint(color, "90", &format!("⏱ {}", format_duration(ms))));
+    }
+
+    [head.join(" "), body.join(&sep)]
+        .into_iter()
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The branch checked out in `dir` or the repository above it, read from `.git/HEAD`
+/// (no git process). A detached HEAD shows its short commit.
+pub fn git_branch(dir: &Path) -> Option<String> {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        let dotgit = d.join(".git");
+        let git_dir = if dotgit.is_dir() {
+            Some(dotgit)
+        } else if dotgit.is_file() {
+            // A worktree or submodule: "gitdir: <path>".
+            let text = std::fs::read_to_string(&dotgit).ok()?;
+            let target = text.trim().strip_prefix("gitdir:")?.trim();
+            Some(d.join(target))
+        } else {
+            None
+        };
+        if let Some(g) = git_dir {
+            let head = std::fs::read_to_string(g.join("HEAD")).ok()?;
+            let head = head.trim();
+            return match head.strip_prefix("ref:") {
+                Some(r) => Some(r.trim().trim_start_matches("refs/heads/").to_owned()),
+                None => Some(head.chars().take(7).collect()).filter(|h: &String| !h.is_empty()),
+            };
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+fn extras(input: &StatusLineInput) -> Extras {
+    let dir = input
+        .workspace
+        .as_ref()
+        .and_then(|w| w.current_dir.as_deref())
+        .or(input.cwd.as_deref())
+        .filter(|d| !d.is_empty());
+    Extras {
+        compact_window: configured_compact_window(input),
+        branch: dir.and_then(|d| git_branch(Path::new(d))),
+    }
 }
 
 /// Entry point of `tg-monitor statusline [--chain <command>]`.
@@ -487,11 +653,11 @@ pub fn run(data_dir: &Path, args: &[String]) -> i32 {
                 let _ = stdout.write_all(&out);
             }
             None => {
-                let _ = writeln!(stdout, "{}", status_text(&input, configured_compact_window(&input)));
+                let _ = writeln!(stdout, "{}", status_text(&input, &extras(&input), true));
             }
         },
         None => {
-            let _ = writeln!(stdout, "{}", status_text(&input, configured_compact_window(&input)));
+            let _ = writeln!(stdout, "{}", status_text(&input, &extras(&input), true));
         }
     }
     0
@@ -582,7 +748,7 @@ mod tests {
             Some(1_738_857_600)
         );
         assert_eq!(rec.claude_version.as_deref(), Some("2.1.90"));
-        assert_eq!(default_status_text(&input), "Opus · 5h 24% · 7d 41%");
+        assert_eq!(default_status_text(&input).lines().last(), Some("5h 24% · 7d 41%"));
         // Only rate-limit data is persisted: nothing about sessions or transcripts.
         let json = serde_json::to_string(&rec).unwrap();
         assert!(!json.contains("transcript") && !json.contains("abc123"));
@@ -594,7 +760,7 @@ mod tests {
         assert!(record_from_input(&input, 0).is_none());
         let input: StatusLineInput = serde_json::from_str(r#"{"model":{"display_name":"Sonnet"}}"#).unwrap();
         assert!(record_from_input(&input, 0).is_none());
-        assert_eq!(default_status_text(&input), "Sonnet");
+        assert_eq!(default_status_text(&input), "[Sonnet]");
     }
 
     #[test]
@@ -620,11 +786,17 @@ mod tests {
             .unwrap();
             default_status_text(&input)
         };
-        assert_eq!(text("2.1.336"), "Opus · ctx 120K/200K · auto-compact 72% · 5h 5%");
-        assert_eq!(text("2.2.0"), "Opus · ctx 120K/200K · auto-compact 72% · 5h 5%");
+        assert_eq!(
+            text("2.1.336"),
+            "[Opus]\n██████░░░░ 60% · 120K/200K · auto-compact 72% | 5h 5%"
+        );
+        assert_eq!(
+            text("2.2.0"),
+            "[Opus]\n██████░░░░ 60% · 120K/200K · auto-compact 72% | 5h 5%"
+        );
         // Older versions measure against the whole window: not shown as auto-compact.
-        assert_eq!(text("2.1.90"), "Opus · ctx 120K/200K · 5h 5%");
-        assert_eq!(text("dev"), "Opus · ctx 120K/200K · 5h 5%");
+        assert_eq!(text("2.1.90"), "[Opus]\n██████░░░░ 60% · 120K/200K | 5h 5%");
+        assert_eq!(text("dev"), "[Opus]\n██████░░░░ 60% · 120K/200K | 5h 5%");
     }
 
     #[test]
@@ -651,34 +823,57 @@ mod tests {
     #[test]
     fn context_shown_against_the_compact_window() {
         let input: StatusLineInput = serde_json::from_str(
-            r#"{"version":"2.1.90","model":{"id":"claude-opus-5-5","display_name":"Opus 5.5"},"effort":{"level":"high"},
-                "context_window":{"total_input_tokens":59300,"context_window_size":1000000,"used_percentage":6}}"#,
+            r#"{"version":"2.1.400","model":{"id":"claude-opus-5-5","display_name":"Opus 5.5"},"effort":{"level":"high"},
+                "cwd":"/home/me/my-app","cost":{"total_duration_ms":723000},
+                "context_window":{"total_input_tokens":59300,"context_window_size":1000000,"used_percentage":15},
+                "rate_limits":{"five_hour":{"used_percentage":13,"resets_at":1},"seven_day":{"used_percentage":54,"resets_at":1}}}"#,
         )
         .unwrap();
+        let text = |w| {
+            let extras = Extras {
+                compact_window: w,
+                branch: Some("feature/auth".into()),
+            };
+            status_text(&input, &extras, false)
+        };
         assert_eq!(
-            status_text(&input, Some(400_000)),
-            "Opus 5.5 - high · ctx 59.3K/400K · auto-compact 15%"
+            text(Some(400_000)),
+            "[Opus 5.5 - high] 📁 my-app | 🌿 feature/auth\n\
+             █░░░░░░░░░ 15% · 59.3K/400K | 5h 13% · 7d 54% | ⏱ 12m 3s"
         );
         // Capped at the model's window, raised to Claude Code's minimum.
-        assert_eq!(
-            status_text(&input, Some(2_000_000)),
-            "Opus 5.5 - high · ctx 59.3K/1M · auto-compact 6%"
-        );
-        assert_eq!(
-            status_text(&input, Some(50_000)),
-            "Opus 5.5 - high · ctx 59.3K/100K · auto-compact 59%"
-        );
-        assert_eq!(status_text(&input, None), "Opus 5.5 - high · ctx 59.3K/1M");
+        assert!(text(Some(2_000_000)).contains(" 6% · 59.3K/1M | "));
+        assert!(text(Some(50_000)).contains("██████░░░░ 59% · 59.3K/100K | "));
+        // Nothing set here: the model's window, and Claude Code's own auto-compact figure.
+        assert!(text(None).contains(" 6% · 59.3K/1M · auto-compact 15% | "));
+        // Colours wrap the parts; the text is the same.
+        let extras = Extras::default();
+        let colored = status_text(&input, &extras, true);
+        assert!(colored.contains("\x1b[36m[Opus 5.5 - high]\x1b[0m"));
+        assert!(colored.contains("\x1b[32m15%\x1b[0m") || colored.contains("\x1b[32m6%\x1b[0m"));
+    }
+
+    #[test]
+    fn branch_from_git_head() {
+        let dir = std::env::temp_dir().join(format!("tgm-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("src/ui")).unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/feature/auth\n").unwrap();
+        assert_eq!(git_branch(&dir.join("src/ui")).as_deref(), Some("feature/auth"));
+        std::fs::write(dir.join(".git/HEAD"), "96d09ef0123456789\n").unwrap();
+        assert_eq!(git_branch(&dir).as_deref(), Some("96d09ef"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn effort_follows_the_model() {
         let input: StatusLineInput =
             serde_json::from_str(r#"{"model":{"display_name":"Opus 5.5"},"effort":{"level":"high"}}"#).unwrap();
-        assert_eq!(default_status_text(&input), "Opus 5.5 - high");
+        assert_eq!(default_status_text(&input), "[Opus 5.5 - high]");
         let input: StatusLineInput =
             serde_json::from_str(r#"{"model":{"display_name":"Opus 5.5"},"effort":{"level":null}}"#).unwrap();
-        assert_eq!(default_status_text(&input), "Opus 5.5");
+        assert_eq!(default_status_text(&input), "[Opus 5.5]");
     }
 
     #[test]
@@ -706,7 +901,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(context_from_input(&input, 0, vec![]).unwrap().1.used_percentage, 25.0);
-        assert_eq!(default_status_text(&input), "ctx 50K/200K");
+        assert_eq!(default_status_text(&input), "███░░░░░░░ 25% · 50K/200K");
         // Before the first reply: zeros. The name is kept, the context is empty.
         let input: StatusLineInput = serde_json::from_str(
             r#"{"session_id":"s","session_name":"  Fix   the\nlogin bug ","context_window":{"total_input_tokens":0,"context_window_size":200000,"current_usage":null}}"#,
