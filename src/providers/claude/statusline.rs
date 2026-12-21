@@ -90,10 +90,24 @@ pub struct StatusLineInput {
     pub session_name: Option<String>,
     #[serde(default)]
     pub context_window: Option<ContextWindow>,
+    #[serde(default)]
+    pub effort: Option<Effort>,
+    /// The session's folder: where project settings are looked up.
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+/// `effort` of the payload: the session's reasoning effort ("low" … "max").
+#[derive(Debug, Deserialize, Default)]
+pub struct Effort {
+    #[serde(default)]
+    pub level: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 pub struct Model {
+    #[serde(default)]
+    pub id: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
 }
@@ -219,6 +233,80 @@ fn auto_compact_percentage(input: &StatusLineInput) -> Option<f64> {
     p.is_finite().then(|| p.clamp(0.0, 100.0))
 }
 
+/// Smallest auto-compact window Claude Code accepts.
+const MIN_COMPACT_WINDOW: u64 = 100_000;
+
+/// A window size as written in settings or the environment: a token count, or a
+/// number with `k` / `M`. In a settings value a bare 100–1000 means thousands, as
+/// with `/autocompact`. `auto` (the default window) and anything else read as none.
+fn parse_window(text: &str, bare_thousands: bool) -> Option<u64> {
+    let t = text.trim().to_ascii_lowercase();
+    let (num, mult) = match t.strip_suffix('k') {
+        Some(n) => (n, 1_000.0),
+        None => match t.strip_suffix('m') {
+            Some(n) => (n, 1_000_000.0),
+            None => (t.as_str(), 1.0),
+        },
+    };
+    let n: f64 = num.trim().parse().ok().filter(|n: &f64| n.is_finite() && *n > 0.0)?;
+    let mult = if mult == 1.0 && bare_thousands && (100.0..=1000.0).contains(&n) {
+        1_000.0
+    } else {
+        mult
+    };
+    Some((n * mult) as u64)
+}
+
+fn window_value(v: &serde_json::Value) -> Option<u64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_f64().filter(|n| *n > 0.0).map(|n| n as u64),
+        serde_json::Value::String(s) => parse_window(s, true),
+        _ => None,
+    }
+}
+
+/// The auto-compact window one settings file sets for `model_id`: the model's own
+/// entry in `modelSettings` (what `/autocompact` saves), else `autoCompactWindow`.
+pub fn compact_window_in(settings: &serde_json::Value, model_id: Option<&str>) -> Option<u64> {
+    let per_model = model_id.and_then(|id| {
+        let models = settings.get("modelSettings")?;
+        // "claude-opus-5-5[1m]" is saved under "claude-opus-5-5".
+        let base = id.split('[').next().unwrap_or(id);
+        [id, base]
+            .iter()
+            .find_map(|k| models.get(*k)?.get("autoCompactWindow").and_then(window_value))
+    });
+    per_model.or_else(|| settings.get("autoCompactWindow").and_then(window_value))
+}
+
+/// The auto-compact window set on this machine, if any: `CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
+/// else the most specific settings file that sets one (the project's local
+/// settings, the project's, then the user's). A window set only with
+/// `claude --autocompact` cannot be seen from here.
+fn configured_compact_window(input: &StatusLineInput) -> Option<u64> {
+    if let Some(w) = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+        .ok()
+        .and_then(|v| parse_window(&v, false))
+    {
+        return Some(w);
+    }
+    let model_id = input.model.as_ref().and_then(|m| m.id.as_deref());
+    let mut files = Vec::new();
+    if let Some(cwd) = input.cwd.as_deref().filter(|c| !c.is_empty()) {
+        let dir = Path::new(cwd).join(".claude");
+        files.push(dir.join("settings.local.json"));
+        files.push(dir.join("settings.json"));
+    }
+    files.extend(super::connect::settings_path());
+    files.iter().find_map(|f| {
+        let bytes = std::fs::read(f).ok()?;
+        // Windows editors may add a byte order mark.
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        compact_window_in(&json, model_id)
+    })
+}
+
 /// The process IDs above this one, nearest first.
 fn ancestor_pids() -> Vec<u32> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
@@ -305,17 +393,43 @@ fn pct(w: &Option<RateWindow>) -> Option<String> {
 
 /// The default status line text (when no `--chain` command is given).
 pub fn default_status_text(input: &StatusLineInput) -> String {
+    status_text(input, None)
+}
+
+/// The status line, with `compact_window` the auto-compact window set on the machine
+/// (see [`configured_compact_window`]): the context is then shown against it.
+pub fn status_text(input: &StatusLineInput, compact_window: Option<u64>) -> String {
     let mut parts = Vec::new();
-    if let Some(name) = input.model.as_ref().and_then(|m| m.display_name.clone()) {
-        parts.push(name);
+    let effort = input
+        .effort
+        .as_ref()
+        .and_then(|e| e.level.as_deref())
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    match (input.model.as_ref().and_then(|m| m.display_name.clone()), effort) {
+        (Some(name), Some(level)) => parts.push(format!("{name} - {level}")),
+        (Some(name), None) => parts.push(name),
+        (None, Some(level)) => parts.push(level.to_owned()),
+        (None, None) => {}
     }
     // This session's context, "ctx 322.5K/400K", once Claude has replied.
     let (used, window) = context_tokens(input);
     if used > 0 {
         use crate::ui::view::format_tokens;
-        parts.push(format!("ctx {}/{}", format_tokens(used), format_tokens(window)));
-        if let Some(p) = auto_compact_percentage(input) {
-            parts.push(format!("auto-compact {p:.0}%"));
+        // Never above the model's own window, never below Claude Code's minimum.
+        match compact_window.map(|w| w.max(MIN_COMPACT_WINDOW).min(window)) {
+            Some(cw) => {
+                parts.push(format!("ctx {}/{}", format_tokens(used), format_tokens(cw)));
+                let p = auto_compact_percentage(input)
+                    .unwrap_or_else(|| (used as f64 * 100.0 / cw as f64).clamp(0.0, 100.0));
+                parts.push(format!("auto-compact {p:.0}%"));
+            }
+            None => {
+                parts.push(format!("ctx {}/{}", format_tokens(used), format_tokens(window)));
+                if let Some(p) = auto_compact_percentage(input) {
+                    parts.push(format!("auto-compact {p:.0}%"));
+                }
+            }
         }
     }
     if let Some(l) = &input.rate_limits {
@@ -373,11 +487,11 @@ pub fn run(data_dir: &Path, args: &[String]) -> i32 {
                 let _ = stdout.write_all(&out);
             }
             None => {
-                let _ = writeln!(stdout, "{}", default_status_text(&input));
+                let _ = writeln!(stdout, "{}", status_text(&input, configured_compact_window(&input)));
             }
         },
         None => {
-            let _ = writeln!(stdout, "{}", default_status_text(&input));
+            let _ = writeln!(stdout, "{}", status_text(&input, configured_compact_window(&input)));
         }
     }
     0
@@ -511,6 +625,60 @@ mod tests {
         // Older versions measure against the whole window: not shown as auto-compact.
         assert_eq!(text("2.1.90"), "Opus · ctx 120K/200K · 5h 5%");
         assert_eq!(text("dev"), "Opus · ctx 120K/200K · 5h 5%");
+    }
+
+    #[test]
+    fn compact_window_from_settings() {
+        let v = |j: &str| serde_json::from_str::<serde_json::Value>(j).unwrap();
+        let top = v(r#"{"autoCompactWindow":400000}"#);
+        assert_eq!(compact_window_in(&top, Some("claude-opus-5-5")), Some(400_000));
+        // The model's own entry wins; "[1m]" is saved under the plain ID.
+        let both =
+            v(r#"{"autoCompactWindow":400000,"modelSettings":{"claude-opus-5-5":{"autoCompactWindow":"500k"}}}"#);
+        assert_eq!(compact_window_in(&both, Some("claude-opus-5-5[1m]")), Some(500_000));
+        assert_eq!(compact_window_in(&both, Some("claude-sonnet-5-5")), Some(400_000));
+        // "auto" is no window of its own.
+        let auto =
+            v(r#"{"autoCompactWindow":400000,"modelSettings":{"claude-opus-5-5":{"autoCompactWindow":"auto"}}}"#);
+        assert_eq!(compact_window_in(&auto, Some("claude-opus-5-5")), Some(400_000));
+        assert_eq!(compact_window_in(&v("{}"), None), None);
+        assert_eq!(parse_window("400", true), Some(400_000));
+        assert_eq!(parse_window("1M", false), Some(1_000_000));
+        assert_eq!(parse_window("400000", false), Some(400_000));
+        assert_eq!(parse_window("auto", true), None);
+    }
+
+    #[test]
+    fn context_shown_against_the_compact_window() {
+        let input: StatusLineInput = serde_json::from_str(
+            r#"{"version":"2.1.90","model":{"id":"claude-opus-5-5","display_name":"Opus 5.5"},"effort":{"level":"high"},
+                "context_window":{"total_input_tokens":59300,"context_window_size":1000000,"used_percentage":6}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            status_text(&input, Some(400_000)),
+            "Opus 5.5 - high · ctx 59.3K/400K · auto-compact 15%"
+        );
+        // Capped at the model's window, raised to Claude Code's minimum.
+        assert_eq!(
+            status_text(&input, Some(2_000_000)),
+            "Opus 5.5 - high · ctx 59.3K/1M · auto-compact 6%"
+        );
+        assert_eq!(
+            status_text(&input, Some(50_000)),
+            "Opus 5.5 - high · ctx 59.3K/100K · auto-compact 59%"
+        );
+        assert_eq!(status_text(&input, None), "Opus 5.5 - high · ctx 59.3K/1M");
+    }
+
+    #[test]
+    fn effort_follows_the_model() {
+        let input: StatusLineInput =
+            serde_json::from_str(r#"{"model":{"display_name":"Opus 5.5"},"effort":{"level":"high"}}"#).unwrap();
+        assert_eq!(default_status_text(&input), "Opus 5.5 - high");
+        let input: StatusLineInput =
+            serde_json::from_str(r#"{"model":{"display_name":"Opus 5.5"},"effort":{"level":null}}"#).unwrap();
+        assert_eq!(default_status_text(&input), "Opus 5.5");
     }
 
     #[test]
