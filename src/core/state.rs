@@ -222,16 +222,17 @@ impl UsageState {
         }
     }
 
-    /// The window the UI headlines: the limit closest to running out, so a full
-    /// weekly window is never hidden behind a quiet 5-hour one. Pools that add to
-    /// a limit rather than cap it (Claude's extra-usage spend, Kiro's bonus
-    /// credits) only headline when nothing else is there. Ties keep provider order.
+    /// The window the UI headlines: the provider's first real limit (Claude's
+    /// 5-hour window), unless a later one is used up, since that one is what stops
+    /// the agent then. Pools that add to a limit rather than cap it (Claude's
+    /// extra-usage spend, Kiro's bonus credits) only headline when nothing else is there.
     pub fn primary(&self) -> Option<&UsageWindow> {
         let windows = self.windows();
-        windows
-            .iter()
-            .filter(|w| !w.is_add_on())
-            .reduce(|best, w| if w.percentage > best.percentage { w } else { best })
+        let mut limits = windows.iter().filter(|w| !w.is_add_on());
+        let first = limits.next();
+        limits
+            .find(|w| w.percentage >= 100.0)
+            .or(first)
             .or_else(|| windows.first())
     }
 }
@@ -349,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn primary_is_the_limit_closest_to_running_out() {
+    fn primary_is_the_first_limit_unless_another_is_used_up() {
         let w = |label, pct| UsageWindow {
             label,
             period: UsagePeriod::Other,
@@ -366,12 +367,12 @@ mod tests {
             plan: None,
             notes: vec![],
         };
-        // A nearly full week outranks a quiet 5-hour window.
+        // The 5-hour window headlines, even below a busier week.
         let s = state(vec![w("5-hour", 10.0), w("Weekly", 92.0)]);
-        assert_eq!(s.primary().unwrap().label, "Weekly");
-        // Ties keep provider order.
-        let s = state(vec![w("5-hour", 40.0), w("Weekly", 40.0)]);
         assert_eq!(s.primary().unwrap().label, "5-hour");
+        // A used-up week stops the agent: it headlines then.
+        let s = state(vec![w("5-hour", 10.0), w("Weekly", 100.0)]);
+        assert_eq!(s.primary().unwrap().label, "Weekly");
         // Add-on pools never outrank a real limit, but headline when alone.
         let s = state(vec![w("5-hour", 20.0), w("Spend", 100.0)]);
         assert_eq!(s.primary().unwrap().label, "5-hour");

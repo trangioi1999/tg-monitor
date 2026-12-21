@@ -201,6 +201,24 @@ fn context_tokens(input: &StatusLineInput) -> (u64, u64) {
     (used, window)
 }
 
+/// How far this session is towards auto-compact. Claude Code's `used_percentage`
+/// is measured against the auto-compact window from version 2.1.336 (before that,
+/// against the whole window), so older versions show nothing rather than a wrong figure.
+fn auto_compact_percentage(input: &StatusLineInput) -> Option<f64> {
+    const SINCE: [u32; 3] = [2, 1, 336];
+    let version: Vec<u32> = input
+        .version
+        .as_deref()?
+        .split('.')
+        .map(|p| p.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    if version.as_slice() < SINCE.as_slice() {
+        return None;
+    }
+    let p = input.context_window.as_ref()?.used_percentage?;
+    p.is_finite().then(|| p.clamp(0.0, 100.0))
+}
+
 /// The process IDs above this one, nearest first.
 fn ancestor_pids() -> Vec<u32> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
@@ -296,6 +314,9 @@ pub fn default_status_text(input: &StatusLineInput) -> String {
     if used > 0 {
         use crate::ui::view::format_tokens;
         parts.push(format!("ctx {}/{}", format_tokens(used), format_tokens(window)));
+        if let Some(p) = auto_compact_percentage(input) {
+            parts.push(format!("auto-compact {p:.0}%"));
+        }
     }
     if let Some(l) = &input.rate_limits {
         if let Some(p) = pct(&l.five_hour) {
@@ -472,6 +493,24 @@ mod tests {
         let s = rec.rate_limits.spend_limit.unwrap();
         assert_eq!(s.limit_usd, Some(500.0));
         assert_eq!(s.period.as_deref(), Some("monthly"));
+    }
+
+    #[test]
+    fn auto_compact_shown_from_the_version_that_measures_it() {
+        let text = |version: &str| {
+            let input: StatusLineInput = serde_json::from_str(&format!(
+                r#"{{"version":"{version}","model":{{"display_name":"Opus"}},
+                    "context_window":{{"total_input_tokens":120000,"context_window_size":200000,"used_percentage":72.4}},
+                    "rate_limits":{{"five_hour":{{"used_percentage":5,"resets_at":1}}}}}}"#
+            ))
+            .unwrap();
+            default_status_text(&input)
+        };
+        assert_eq!(text("2.1.336"), "Opus · ctx 120K/200K · auto-compact 72% · 5h 5%");
+        assert_eq!(text("2.2.0"), "Opus · ctx 120K/200K · auto-compact 72% · 5h 5%");
+        // Older versions measure against the whole window: not shown as auto-compact.
+        assert_eq!(text("2.1.90"), "Opus · ctx 120K/200K · 5h 5%");
+        assert_eq!(text("dev"), "Opus · ctx 120K/200K · 5h 5%");
     }
 
     #[test]

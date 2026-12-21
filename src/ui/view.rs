@@ -602,7 +602,7 @@ fn row_for(p: &ProviderStatus, now: SystemTime, home: Option<&Path>) -> RowView 
     };
     match &p.usage {
         UsageState::Available { windows, plan, .. } => {
-            // The ring shows the limit closest to running out, not just the first.
+            // The ring shows the first limit (5 hours), or one that is used up.
             let primary = p.usage.primary().unwrap_or(&windows[0]);
             row.tag = plan.as_deref().and_then(|pl| plan_tag(pl, p.display_name));
             row.ring = Some(RingView {
