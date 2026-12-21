@@ -75,6 +75,26 @@ pub struct Session {
     pub name: Option<String>,
     /// How full its context window is, from Claude Code's status line (Claude only).
     pub context: Option<ContextUsage>,
+    /// What it is doing now, from the tail of its transcript (Claude only).
+    pub activity: Option<SessionActivity>,
+}
+
+/// What a session is doing, and since when.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionActivity {
+    pub step: SessionStep,
+    /// Unix seconds when this step began.
+    pub since: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionStep {
+    /// A tool is running: "Cloning the repo", "Reading main.rs".
+    Tool(String),
+    /// Between tools: the model is working on its next step.
+    Thinking,
+    /// The turn is over, or the agent asked something: it needs the user.
+    Waiting(Option<String>),
 }
 
 /// A session's context window, as Claude Code reported it after its last reply.
@@ -148,6 +168,12 @@ impl UsageWindow {
     pub fn is_expired(&self, now: SystemTime) -> bool {
         self.resets_at.is_some_and(|r| r <= now)
     }
+
+    /// A pool on top of the plan's limits (extra-usage spend, bonus credits):
+    /// using it up does not stop the agent.
+    pub fn is_add_on(&self) -> bool {
+        matches!(self.label, "Spend" | "Bonus")
+    }
 }
 
 /// Account usage state of a provider.
@@ -196,9 +222,17 @@ impl UsageState {
         }
     }
 
-    /// The window the UI headlines: the first one in provider order.
+    /// The window the UI headlines: the limit closest to running out, so a full
+    /// weekly window is never hidden behind a quiet 5-hour one. Pools that add to
+    /// a limit rather than cap it (Claude's extra-usage spend, Kiro's bonus
+    /// credits) only headline when nothing else is there. Ties keep provider order.
     pub fn primary(&self) -> Option<&UsageWindow> {
-        self.windows().first()
+        let windows = self.windows();
+        windows
+            .iter()
+            .filter(|w| !w.is_add_on())
+            .reduce(|best, w| if w.percentage > best.percentage { w } else { best })
+            .or_else(|| windows.first())
     }
 }
 
@@ -312,6 +346,37 @@ mod tests {
         assert_eq!(UsageWindow::percentage_of(f64::NAN, 10.0), None);
         // Overage is reported, not clamped.
         assert_eq!(UsageWindow::percentage_of(60.0, 50.0), Some(120.0));
+    }
+
+    #[test]
+    fn primary_is_the_limit_closest_to_running_out() {
+        let w = |label, pct| UsageWindow {
+            label,
+            period: UsagePeriod::Other,
+            used: None,
+            limit: None,
+            percentage: pct,
+            resets_at: None,
+            reset_label: None,
+            source: UsageSource::ClaudeStatusLine,
+        };
+        let state = |windows| UsageState::Available {
+            windows,
+            as_of: SystemTime::UNIX_EPOCH,
+            plan: None,
+            notes: vec![],
+        };
+        // A nearly full week outranks a quiet 5-hour window.
+        let s = state(vec![w("5-hour", 10.0), w("Weekly", 92.0)]);
+        assert_eq!(s.primary().unwrap().label, "Weekly");
+        // Ties keep provider order.
+        let s = state(vec![w("5-hour", 40.0), w("Weekly", 40.0)]);
+        assert_eq!(s.primary().unwrap().label, "5-hour");
+        // Add-on pools never outrank a real limit, but headline when alone.
+        let s = state(vec![w("5-hour", 20.0), w("Spend", 100.0)]);
+        assert_eq!(s.primary().unwrap().label, "5-hour");
+        let s = state(vec![w("Bonus", 30.0)]);
+        assert_eq!(s.primary().unwrap().label, "Bonus");
     }
 
     #[test]

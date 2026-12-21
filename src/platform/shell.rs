@@ -23,7 +23,7 @@ use winit::window::{Theme, Window, WindowAttributes, WindowId, WindowLevel};
 use super::tray::{AppMenu, Hotkey, MenuCommand};
 use super::{system, window};
 use crate::app::{Action, Controller, WidgetCommand, widget_click};
-use crate::core::config::{SIZES, SavedPosition, Settings, WindowMode, size_index};
+use crate::core::config::{CollapseTo, SIZES, SavedPosition, Settings, WindowMode, size_index};
 use crate::core::scheduler::{SnapshotSink, Worker, WorkerCommand, initial_statuses};
 use crate::core::state::{ProviderId, SetupAction, SharedSnapshot, Snapshot, UsageState};
 use crate::platform::install::{self, Placement};
@@ -138,6 +138,10 @@ struct Shell {
     worker: Option<Worker>,
     widget: Option<Surface>,
     menu_win: Option<Surface>,
+    /// The gear menu has been the key window. Only then does losing focus close
+    /// it: winit on macOS sends a synthetic `Focused(false)` right after creating
+    /// any window, which would otherwise close the menu as it opens.
+    menu_focused: bool,
     settings_win: Option<Surface>,
     tab: SettingsTab,
     agents: Vec<AgentInfo>,
@@ -158,6 +162,8 @@ struct Shell {
     vm: Option<ViewModel>,
     tray_menu: Option<AppMenu>,
     tray: Option<tray_icon::TrayIcon>,
+    /// The text next to the menu bar icon while the widget is collapsed into it.
+    tray_title: Option<String>,
     hotkey: Option<Hotkey>,
     visible: bool,
     save_at: Option<Instant>,
@@ -232,6 +238,11 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
 
     let store = SettingsStore::new(&data_dir);
     let mut settings = store.load();
+    if bench_secs.is_some() {
+        // The UI walk measures the pill; collapsed into the menu bar there is no
+        // window to measure. Benches do not save settings.
+        settings.collapse_to = CollapseTo::Pill;
+    }
     // The older AI Monitor build registered itself under another name.
     system::migrate_legacy_autostart();
     settings.launch_at_login = system::is_launch_at_login();
@@ -296,6 +307,7 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
         worker: Some(worker),
         widget: None,
         menu_win: None,
+        menu_focused: false,
         settings_win: None,
         tab: SettingsTab::General,
         agents: Vec::new(),
@@ -312,6 +324,7 @@ pub fn run(data_dir: PathBuf, bench_secs: Option<u64>) -> i32 {
         vm: None,
         tray_menu: None,
         tray: None,
+        tray_title: None,
         hotkey: None,
         save_at: None,
         utc_offset: system::utc_offset_secs(),
@@ -409,6 +422,16 @@ fn clamp_to(monitor: Option<&MonitorHandle>, pos: PhysicalPosition<i32>, size: (
 
 /// Renders `scene` into the surface's window, sized to the scene, with its
 /// top-left at `pos`.
+/// "68% · 65%": the pinned agents' percentages, for the menu bar.
+fn menu_bar_title(vm: &ViewModel) -> String {
+    vm.compact
+        .pins
+        .iter()
+        .filter_map(|p| p.percentage.clone())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 fn paint(
     s: &mut Surface,
     scene: Scene,
@@ -557,6 +580,57 @@ impl Shell {
         }
         self.vm = Some(vm);
         self.redraw_widget(false);
+        self.sync_collapsed();
+    }
+
+    /// macOS, collapsed into the menu bar: the widget window is hidden and the
+    /// menu bar icon carries the pinned agents' percentages.
+    fn in_menu_bar(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.settings.collapse_to == CollapseTo::MenuBar
+            && self.tray.is_some()
+            && self.wstate.mode == WindowMode::Compact
+    }
+
+    /// The menu bar icon's text, and what a left click on it does.
+    fn sync_collapsed(&mut self) {
+        let Some(tray) = &self.tray else { return };
+        if cfg!(target_os = "macos") {
+            // In menu bar mode a left click opens the panel; the menu stays on right click.
+            tray.set_show_menu_on_left_click(self.settings.collapse_to != CollapseTo::MenuBar);
+        }
+        let title = match (self.in_menu_bar() && self.visible, self.vm.as_ref()) {
+            (true, Some(vm)) => Some(menu_bar_title(vm)).filter(|t| !t.is_empty()),
+            _ => None,
+        };
+        if title != self.tray_title {
+            tray.set_title(title.as_deref());
+            self.tray_title = title;
+        }
+    }
+
+    /// A left click on the menu bar icon in menu bar mode: opens the panel just
+    /// under the icon, or collapses it back into the menu bar.
+    fn toggle_from_menu_bar(&mut self, icon: tray_icon::Rect) {
+        if !self.visible {
+            self.set_visible(true);
+        }
+        if self.wstate.mode == WindowMode::Expanded {
+            self.set_mode(WindowMode::Compact);
+            return;
+        }
+        self.set_mode(WindowMode::Expanded);
+        let Some(s) = self.widget.as_ref() else { return };
+        let size = s.window.outer_size();
+        let mg = (shadow_margin() as f64 * s.window.scale_factor() * self.settings.ui_scale as f64) as i32;
+        // Centred under the icon, the panel's top edge just below the menu bar.
+        let pos = PhysicalPosition::new(
+            (icon.position.x + icon.size.width as f64 / 2.0) as i32 - size.width as i32 / 2,
+            (icon.position.y + icon.size.height as f64) as i32 + 4 - mg,
+        );
+        let pos = clamp_to(s.window.current_monitor().as_ref(), pos, (size.width, size.height));
+        s.window.set_outer_position(pos);
+        s.window.focus_window();
     }
 
     fn redraw(&mut self, kind: Kind) {
@@ -596,7 +670,7 @@ impl Shell {
         let Some(scene) = self.build_scene(Kind::Widget, hover) else {
             return;
         };
-        if !self.visible {
+        if !self.visible || self.in_menu_bar() {
             // Keep hit regions current, but skip rasterizing for a hidden window.
             if let Some(s) = self.widget.as_mut() {
                 s.scene = Some(scene);
@@ -654,12 +728,14 @@ impl Shell {
             self.close_menu();
             self.close_card();
         }
+        let shown = visible && !self.in_menu_bar();
         if let Some(s) = &self.widget {
-            s.window.set_visible(visible);
+            s.window.set_visible(shown);
         }
         if visible {
             self.refresh_view(true);
         }
+        self.sync_collapsed();
         self.sync_menu();
         self.schedule_save();
     }
@@ -698,6 +774,10 @@ impl Shell {
         {
             self.pill_home = Some((pill, panel));
         }
+        if let Some(s) = &self.widget {
+            s.window.set_visible(self.visible && !self.in_menu_bar());
+        }
+        self.sync_collapsed();
         self.sync_menu();
         self.schedule_save();
     }
@@ -856,6 +936,7 @@ impl Shell {
         };
         paint(&mut s, scene, scale, pos, &mut self.renderer, &mut self.text);
         s.window.set_visible(true);
+        self.menu_focused = false;
         s.window.focus_window();
         self.menu_win = Some(s);
     }
@@ -1059,6 +1140,11 @@ impl Shell {
             }
             Hit::Footer(f) => {
                 self.settings.footer = f;
+                self.settings_changed(false);
+            }
+            Hit::CollapseTo(c) => {
+                self.settings.collapse_to = c;
+                self.sync_collapsed();
                 self.settings_changed(false);
             }
             Hit::PillProvider => {
@@ -1329,10 +1415,12 @@ impl Shell {
         self.widget = Some(s);
         self.redraw_widget(false);
         if self.visible
+            && !self.in_menu_bar()
             && let Some(s) = &self.widget
         {
             s.window.set_visible(true);
         }
+        self.sync_collapsed();
     }
 
     fn initial_position(&self, el: &ActiveEventLoop, w: u32, h: u32) -> PhysicalPosition<i32> {
@@ -1664,7 +1752,8 @@ impl ApplicationHandler<UserEvent> for Shell {
             WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
                 self.key_event(kind, &key.logical_key)
             }
-            WindowEvent::Focused(false) if kind == Kind::Menu => self.close_menu(),
+            WindowEvent::Focused(true) if kind == Kind::Menu => self.menu_focused = true,
+            WindowEvent::Focused(false) if kind == Kind::Menu && self.menu_focused => self.close_menu(),
             WindowEvent::Moved(pos) if kind == Kind::Widget => {
                 if self.visible && self.bench.is_none() {
                     // Save the pill's own place, not the one shifted for its card.
@@ -1742,8 +1831,13 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
             UserEvent::Tray(e) => {
-                if !cfg!(target_os = "macos") && super::tray::is_primary_click(&e) {
+                if !super::tray::is_primary_click(&e) {
+                } else if !cfg!(target_os = "macos") {
                     self.set_visible(!self.visible);
+                } else if self.settings.collapse_to == CollapseTo::MenuBar
+                    && let tray_icon::TrayIconEvent::Click { rect, .. } = e
+                {
+                    self.toggle_from_menu_bar(rect);
                 }
             }
             UserEvent::Hotkey(e) => {

@@ -7,8 +7,8 @@ use crate::core::config::{FooterMode, Settings};
 use std::path::Path;
 
 use crate::core::state::{
-    ContextUsage, MachineMetrics, ProviderId, ProviderStatus, Session, SetupAction, Snapshot, StopState, UsagePeriod,
-    UsageState, UsageWindow,
+    ContextUsage, MachineMetrics, ProviderId, ProviderStatus, Session, SessionActivity, SessionStep, SetupAction,
+    Snapshot, StopState, UsagePeriod, UsageState, UsageWindow,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,8 +25,10 @@ pub struct MeterView {
     pub fraction: f32,
     pub percentage: f64,
     pub value: String,
-    /// Time left until the window resets, or its reset date.
+    /// Time left until the window resets ("in 2h 14m"), or its reset date.
     pub reset: String,
+    /// This window is the one the ring shows (only marked when there are several).
+    pub headline: bool,
 }
 
 /// "650 / 1,000 credits · Resets Jan 1".
@@ -121,6 +123,50 @@ pub struct SessionView {
     pub has_folder: bool,
     /// The context ring. `None` for agents that do not report context.
     pub context: Option<ContextRing>,
+    /// What it is doing now (Claude), shown in place of `detail`.
+    pub activity: Option<ActivityView>,
+}
+
+/// "Cloning the repo · 8s", "Waiting for you · 3m".
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivityView {
+    pub kind: ActivityKind,
+    pub label: String,
+    /// How long this step has lasted.
+    pub elapsed: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityKind {
+    Working,
+    Thinking,
+    /// It needs the user: the turn ended or it asked something.
+    Waiting,
+}
+
+impl ActivityView {
+    pub fn of(a: &SessionActivity, now: SystemTime) -> ActivityView {
+        let now_s = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let elapsed = format_elapsed((now_s - a.since).max(0) as u64);
+        let (kind, label) = match &a.step {
+            SessionStep::Tool(l) => (ActivityKind::Working, l.clone()),
+            SessionStep::Thinking => (ActivityKind::Thinking, "Thinking".to_owned()),
+            SessionStep::Waiting(why) => (
+                ActivityKind::Waiting,
+                why.clone().unwrap_or_else(|| "Waiting for you".to_owned()),
+            ),
+        };
+        ActivityView { kind, label, elapsed }
+    }
+}
+
+/// "8s", "4m", "1h 5m": how long a step has lasted.
+pub fn format_elapsed(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        _ => format!("{}h {}m", secs / 3600, (secs / 60) % 60),
+    }
 }
 
 /// How full the context ring is drawn.
@@ -408,12 +454,18 @@ fn meter_for(w: &UsageWindow, now: SystemTime) -> MeterView {
         (Some(u), Some(l), "Spend") => format!("${u:.0}/${l:.0}"),
         _ => format_percentage(w.percentage),
     };
+    // A countdown says what it counts to: "in 2h 14m". A date stays as it is.
+    let reset = match w.resets_at {
+        Some(_) => format!("in {}", reset_of(w, now)),
+        None => reset_of(w, now),
+    };
     MeterView {
         label,
         fraction: (w.percentage / 100.0).clamp(0.0, 1.0) as f32,
         percentage: w.percentage,
         value,
-        reset: reset_of(w, now),
+        reset,
+        headline: false,
     }
 }
 
@@ -517,6 +569,7 @@ pub fn sessions_for(p: &ProviderStatus, now: SystemTime, home: Option<&Path>) ->
                     None if p.id == ProviderId::Claude => Some(ContextRing::Waiting),
                     None => None,
                 },
+                activity: s.activity.as_ref().map(|a| ActivityView::of(a, now)),
             }
         })
         .collect()
@@ -549,7 +602,8 @@ fn row_for(p: &ProviderStatus, now: SystemTime, home: Option<&Path>) -> RowView 
     };
     match &p.usage {
         UsageState::Available { windows, plan, .. } => {
-            let primary = &windows[0];
+            // The ring shows the limit closest to running out, not just the first.
+            let primary = p.usage.primary().unwrap_or(&windows[0]);
             row.tag = plan.as_deref().and_then(|pl| plan_tag(pl, p.display_name));
             row.ring = Some(RingView {
                 fraction: (primary.percentage / 100.0).clamp(0.0, 1.0) as f32,
@@ -557,9 +611,17 @@ fn row_for(p: &ProviderStatus, now: SystemTime, home: Option<&Path>) -> RowView 
                 label: format_percentage(primary.percentage),
             });
             // Credits (Kiro) read better as amounts. Percent windows go in the meter grid.
-            match credits_for(primary) {
+            match credits_for(&windows[0]) {
                 Some(c) if windows.len() == 1 => row.credits = Some(c),
-                _ => row.meters = windows.iter().map(|w| meter_for(w, now)).collect(),
+                _ => {
+                    row.meters = windows
+                        .iter()
+                        .map(|w| MeterView {
+                            headline: windows.len() > 1 && std::ptr::eq(w, primary),
+                            ..meter_for(w, now)
+                        })
+                        .collect()
+                }
             }
             row.note = p.usage.shown_note().map(|n| match p.usage.as_of() {
                 Some(t) if now.duration_since(t).is_ok_and(|d| d >= Duration::from_secs(600)) => {
@@ -915,7 +977,9 @@ mod tests {
             .iter()
             .map(|m| (m.label.as_str(), m.reset.as_str()))
             .collect();
-        assert_eq!(labels, [("5 hours", "2h 14m"), ("Week", "3d 11h")]);
+        assert_eq!(labels, [("5 hours", "in 2h 14m"), ("Week", "in 3d 11h")]);
+        let headlines: Vec<_> = claude.meters.iter().map(|m| m.headline).collect();
+        assert_eq!(headlines, [true, false], "the ring's window is marked");
         let kiro = &vm.rows[1];
         assert_eq!(kiro.tag.as_deref(), Some("PRO"));
         let c = kiro.credits.as_ref().unwrap();
@@ -1039,6 +1103,7 @@ mod tests {
                 stop: StopState::Running,
                 name: None,
                 context: None,
+                activity: None,
             },
             Session {
                 pid: 11,
@@ -1048,6 +1113,7 @@ mod tests {
                 stop: StopState::Stopping,
                 name: None,
                 context: None,
+                activity: None,
             },
             Session {
                 pid: 12,
@@ -1057,6 +1123,7 @@ mod tests {
                 stop: StopState::Failed("No permission.".into()),
                 name: None,
                 context: None,
+                activity: None,
             },
             Session {
                 pid: 13,
@@ -1066,6 +1133,7 @@ mod tests {
                 stop: StopState::Running,
                 name: None,
                 context: None,
+                activity: None,
             },
         ];
         let v = sessions_for(&p, now, Some(&home));
@@ -1131,6 +1199,7 @@ mod tests {
                 stop: StopState::Running,
                 name: None,
                 context: None,
+                activity: None,
             }];
             p
         };

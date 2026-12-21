@@ -123,6 +123,9 @@ pub struct ContextRecord {
     pub window_tokens: u64,
     /// The bridge's parent, grandparent… One of them is the Claude Code session.
     pub pids: Vec<u32>,
+    /// The session ID: the record's file name, not stored in it.
+    #[serde(skip)]
+    pub session_id: String,
 }
 
 impl ContextRecord {
@@ -155,12 +158,7 @@ pub fn context_from_input(input: &StatusLineInput, now: i64, pids: Vec<u32>) -> 
         return None;
     }
     let cw = input.context_window.as_ref();
-    let window = cw.and_then(|c| c.context_window_size).unwrap_or(0);
-    let used = if window > 0 {
-        cw.and_then(|c| c.total_input_tokens).unwrap_or(0)
-    } else {
-        0
-    };
+    let (used, window) = context_tokens(input);
     let pct = if used > 0 {
         cw.and_then(|c| c.used_percentage)
             .unwrap_or(used as f64 * 100.0 / window as f64)
@@ -185,8 +183,22 @@ pub fn context_from_input(input: &StatusLineInput, now: i64, pids: Vec<u32>) -> 
             used_tokens: used,
             window_tokens: window,
             pids,
+            session_id: String::new(),
         },
     ))
+}
+
+/// Tokens in this session's context and the window's size. Used is 0 until the
+/// window size is known. The widget's context ring reads the same figures.
+fn context_tokens(input: &StatusLineInput) -> (u64, u64) {
+    let cw = input.context_window.as_ref();
+    let window = cw.and_then(|c| c.context_window_size).unwrap_or(0);
+    let used = if window > 0 {
+        cw.and_then(|c| c.total_input_tokens).unwrap_or(0)
+    } else {
+        0
+    };
+    (used, window)
 }
 
 /// The process IDs above this one, nearest first.
@@ -226,7 +238,13 @@ pub fn load_contexts(data_dir: &Path, now: i64) -> Vec<ContextRecord> {
             .ok()
             .and_then(|b| serde_json::from_slice::<ContextRecord>(&b).ok());
         match rec {
-            Some(r) if now - r.updated_at < CONTEXT_KEEP_SECS => out.push(r),
+            Some(mut r) if now - r.updated_at < CONTEXT_KEEP_SECS => {
+                r.session_id = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                out.push(r)
+            }
             _ => {
                 let _ = std::fs::remove_file(&path);
             }
@@ -272,6 +290,12 @@ pub fn default_status_text(input: &StatusLineInput) -> String {
     let mut parts = Vec::new();
     if let Some(name) = input.model.as_ref().and_then(|m| m.display_name.clone()) {
         parts.push(name);
+    }
+    // This session's context, "ctx 322.5K/400K", once Claude has replied.
+    let (used, window) = context_tokens(input);
+    if used > 0 {
+        use crate::ui::view::format_tokens;
+        parts.push(format!("ctx {}/{}", format_tokens(used), format_tokens(window)));
     }
     if let Some(l) = &input.rate_limits {
         if let Some(p) = pct(&l.five_hour) {
@@ -475,6 +499,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(context_from_input(&input, 0, vec![]).unwrap().1.used_percentage, 25.0);
+        assert_eq!(default_status_text(&input), "ctx 50K/200K");
         // Before the first reply: zeros. The name is kept, the context is empty.
         let input: StatusLineInput = serde_json::from_str(
             r#"{"session_id":"s","session_name":"  Fix   the\nlogin bug ","context_window":{"total_input_tokens":0,"context_window_size":200000,"current_usage":null}}"#,
@@ -501,12 +526,18 @@ mod tests {
             used_tokens: 1,
             window_tokens: 10,
             pids: vec![1],
+            session_id: String::new(),
         };
         std::fs::write(sub.join("new.json"), serde_json::to_vec(&rec(1_000_000)).unwrap()).unwrap();
         std::fs::write(sub.join("old.json"), serde_json::to_vec(&rec(0)).unwrap()).unwrap();
         std::fs::write(sub.join("bad.json"), b"{").unwrap();
         let got = load_contexts(&dir, 1_000_100);
-        assert_eq!(got, vec![rec(1_000_000)]);
+        // The session ID comes from the file name.
+        let want = ContextRecord {
+            session_id: "new".into(),
+            ..rec(1_000_000)
+        };
+        assert_eq!(got, vec![want]);
         assert!(!sub.join("old.json").exists() && !sub.join("bad.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

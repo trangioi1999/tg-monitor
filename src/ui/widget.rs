@@ -4,8 +4,8 @@
 use super::scene::{Align, Canvas, Hit, IconKind, Measure, Rect, Scene, Weight, shadow_margin};
 use super::theme::{CARD_WIDTH, EXPANDED_WIDTH, PILL_HEIGHT, Palette, RADIUS, Rgba};
 use super::view::{
-    ContextLevel, ContextRing, FooterView, MeterView, PillPin, RowStatus, RowView, SessionRowState, SessionView,
-    ViewModel,
+    ActivityKind, ActivityView, ContextLevel, ContextRing, FooterView, MeterView, PillPin, RowStatus, RowView,
+    SessionRowState, SessionView, ViewModel,
 };
 use crate::core::config::WindowMode;
 use crate::core::state::ProviderId;
@@ -111,7 +111,18 @@ fn meter_grid(c: &mut Canvas, meters: &[MeterView], accent: super::theme::Rgba, 
         }
         let pal = c.pal;
         let color = pal.level(accent, mv.percentage);
-        c.text_fit(x, y + 10.5, size, Weight::Regular, pal.sub, mv.label.clone(), label_w);
+        // The window the ring shows reads a step brighter, so the ring's figure
+        // can be traced to its line.
+        let label_color = if mv.headline { pal.text } else { pal.sub };
+        c.text_fit(
+            x,
+            y + 10.5,
+            size,
+            Weight::Regular,
+            label_color,
+            mv.label.clone(),
+            label_w,
+        );
         c.bar(
             Rect::new(bar_x, y + 5.0, (bar_right - bar_x).max(12.0), 4.0),
             mv.fraction,
@@ -170,8 +181,10 @@ fn paragraph(
 /// A status line: dot and text. `x` is the dot's left edge, `baseline` the text baseline.
 fn status_line(c: &mut Canvas, x: f32, baseline: f32, size: f32, text: &str, active: bool, max_w: f32) {
     let pal = c.pal;
+    // Green is kept for the live dot alone: the text stays a neutral, so it never
+    // reads like a green usage bar (Antigravity's brand colour, the RAM bar).
     let (dot, color) = if active {
-        (pal.green_dot, pal.green)
+        (pal.green_dot, pal.sub)
     } else {
         (pal.idle, pal.sub)
     };
@@ -264,7 +277,7 @@ fn row(c: &mut Canvas, r: &RowView, st: &WidgetState, x0: f32, y: f32, w: f32) -
         } else {
             IconKind::ChevronRight
         };
-        c.icon(chevron, Rect::new(tx + text_w + 3.0, ct + 23.0, 11.0, 11.0), pal.green);
+        c.icon(chevron, Rect::new(tx + text_w + 3.0, ct + 23.0, 11.0, 11.0), pal.sub);
         c.hit(area, hit);
     } else {
         status_line(c, tx, ct + 32.0, 11.5, &status, active, name_right - tx);
@@ -405,17 +418,19 @@ fn session_line(c: &mut Canvas, id: ProviderId, s: &SessionView, st: &WidgetStat
         let stop = danger_button(&mut items, right - 8.0, yy, "Stop session", Hit::SessionConfirm(s.pid));
         plain_button(&mut items, stop.x - 6.0, yy, "Cancel", Hit::SessionCancel);
         let h = yy + 26.0 + 8.0 - y;
+        // A neutral surface with a hairline: the red button alone says it is
+        // destructive. Radius 8: the list's 12 less its 4 px inset.
         let card = Rect::new(x, y, w, h);
-        c.fill(card, 7.0, DANGER.with_alpha(if pal.dark { 38 } else { 18 }));
-        c.stroke(card, 7.0, DANGER.with_alpha(if pal.dark { 110 } else { 70 }), 1.0);
+        c.fill(card, 8.0, pal.btn);
+        c.stroke(card, 8.0, pal.border, 1.0);
         c.items.append(&mut items.items);
         c.hits.append(&mut items.hits);
         return h;
     }
     match &s.state {
         SessionRowState::Stopping => {
-            // Lined up with the rings and titles of running lines.
-            c.icon(IconKind::Refresh, Rect::new(x + 16.0, y + 11.0, 12.0, 12.0), pal.sub);
+            // A faint dashed ring in the ring's column, lined up with running lines.
+            c.dashed_ring(x + 22.0, y + 17.0, 10.0, 1.5, pal.faint);
             c.text_fit(
                 x + 46.0,
                 y + 21.0,
@@ -432,16 +447,18 @@ fn session_line(c: &mut Canvas, id: ProviderId, s: &SessionView, st: &WidgetStat
             let retry = plain_button(c, right - 6.0, y + 6.0, "Retry", Hit::SessionConfirm(s.pid));
             let tx = x + 46.0;
             let text_w = retry.x - 8.0 - tx;
-            c.text_fit(
+            // The name stays whole on its own line; what failed goes under it.
+            c.text_fit(tx, y + 19.0, 12.0, Weight::Semibold, pal.text, s.title.clone(), text_w);
+            let bottom = paragraph(
+                c,
+                &format!("Couldn't stop. {why}"),
+                11.0,
+                pal.sub,
                 tx,
-                y + 19.0,
-                12.0,
-                Weight::Semibold,
-                pal.text,
-                format!("Couldn't stop {}", s.title),
                 text_w,
+                y + 23.0,
+                15.0,
             );
-            let bottom = paragraph(c, why, 11.0, pal.sub, tx, text_w, y + 23.0, 15.0);
             (bottom + 7.0 - y).max(40.0)
         }
         SessionRowState::Running => {
@@ -481,13 +498,13 @@ fn session_line(c: &mut Canvas, id: ProviderId, s: &SessionView, st: &WidgetStat
             // Buttons are hit first, so they win over the line.
             let stop = Rect::new(right - 6.0 - 28.0, y + (h - 28.0) / 2.0, 28.0, 28.0);
             let folder = Rect::new(stop.x - 4.0 - 28.0, stop.y, 28.0, 28.0);
-            let uptime_w = c.width(&s.uptime, 11.0, Weight::Semibold);
+            let uptime_w = c.width(&s.uptime, 11.0, Weight::Regular);
             let reserve = if hovered {
                 right - if s.has_folder { folder.x } else { stop.x } + 6.0
             } else if s.uptime.is_empty() {
                 10.0
             } else {
-                uptime_w + 22.0
+                uptime_w + 16.0
             };
             if hovered {
                 let stop_hover = c.hovered(Hit::SessionStop(s.pid));
@@ -511,22 +528,15 @@ fn session_line(c: &mut Canvas, id: ProviderId, s: &SessionView, st: &WidgetStat
                     );
                 }
             } else if !s.uptime.is_empty() {
-                // A soft chip: "42m".
-                let chip = Rect::new(
-                    right - 8.0 - uptime_w - 14.0,
-                    y + (h - 20.0) / 2.0,
-                    uptime_w + 14.0,
-                    20.0,
-                );
-                c.fill(chip, 10.0, pal.btn);
+                // Meta, so quiet text: "42m", right-aligned with the panel's numbers.
                 c.text(
-                    chip.x + 7.0,
-                    chip.y + 14.0,
+                    right - 8.0,
+                    y + h / 2.0 + 4.0,
                     11.0,
-                    Weight::Semibold,
-                    pal.sub,
+                    Weight::Regular,
+                    pal.faint,
                     s.uptime.clone(),
-                    Align::Left,
+                    Align::Right,
                 );
             }
             c.hit(stop, Hit::SessionStop(s.pid));
@@ -537,16 +547,59 @@ fn session_line(c: &mut Canvas, id: ProviderId, s: &SessionView, st: &WidgetStat
 
             let text_w = right - reserve - tx;
             c.text_fit(tx, y + 20.0, 12.5, Weight::Semibold, pal.text, s.title.clone(), text_w);
-            c.text_fit(tx, y + 36.0, 11.0, Weight::Regular, pal.sub, s.detail.clone(), text_w);
+            match (&s.activity, hovered) {
+                // What it is doing; on hover, where it runs again.
+                (Some(a), false) => activity_line(c, id, a, tx, y + 36.0, text_w),
+                _ => c.text_fit(tx, y + 36.0, 11.0, Weight::Regular, pal.sub, s.detail.clone(), text_w),
+            }
             h
         }
     }
 }
 
-/// Ring colour for a context level: green, amber, red.
+/// "Cloning the repo · 8s" on a session's second line. A session waiting for
+/// the user reads in its agent's colour: that is the line to look for.
+fn activity_line(c: &mut Canvas, id: ProviderId, a: &ActivityView, x: f32, baseline: f32, max_w: f32) {
+    let pal = c.pal;
+    let size = 11.0;
+    let color = match a.kind {
+        ActivityKind::Working => pal.muted,
+        ActivityKind::Thinking => pal.sub,
+        ActivityKind::Waiting => pal.brand(id).tag_fg,
+    };
+    let tail = format!(" · {}", a.elapsed);
+    let room = max_w - c.width(&tail, size, Weight::Regular);
+    // Shortened here, not by the renderer, so the time follows the words.
+    let mut label = a.label.clone();
+    if c.width(&label, size, Weight::Regular) > room {
+        let chars: Vec<char> = a.label.chars().collect();
+        let mut n = chars.len();
+        while n > 0 {
+            n -= 1;
+            label = format!("{}…", chars[..n].iter().collect::<String>().trim_end());
+            if c.width(&label, size, Weight::Regular) <= room {
+                break;
+            }
+        }
+    }
+    let label_w = c.width(&label, size, Weight::Regular);
+    c.text(x, baseline, size, Weight::Regular, color, label, Align::Left);
+    c.text(
+        x + label_w,
+        baseline,
+        size,
+        Weight::Regular,
+        pal.faint,
+        tail,
+        Align::Left,
+    );
+}
+
+/// Ring colour for a context level: Claude's accent, amber, red. Not green:
+/// green is kept for the live dot, and a green ring beside it read as a status.
 fn level_color(pal: &Palette, level: ContextLevel) -> Rgba {
     match level {
-        ContextLevel::Ok => pal.green_dot,
+        ContextLevel::Ok => pal.claude.accent,
         ContextLevel::Warn => pal.amber,
         ContextLevel::High => pal.red,
     }
@@ -631,7 +684,7 @@ fn context_card(c: &mut Canvas, vm: &ViewModel, st: &WidgetState, top: f32, bott
                     );
                 }
                 let color = level_color(pal, v.level);
-                k.text(l, y0 + 48.0, 18.0, Weight::Bold, color, v.used.clone(), Align::Left);
+                k.text(l, y0 + 48.0, 18.0, Weight::Semibold, color, v.used.clone(), Align::Left);
                 k.text(
                     r,
                     y0 + 48.0,
@@ -736,16 +789,16 @@ fn header(c: &mut Canvas, vm: &ViewModel, st: &WidgetState, x0: f32, y0: f32, w:
         let label = format!("{} active", vm.active_total);
         let x = title_x + c.width("TG Monitor", 13.0, Weight::Semibold) + 12.0;
         let tw = c.width(&label, 11.0, Weight::Semibold);
-        let chip = Rect::new(x, cy - 9.0, 8.0 + 6.0 + 5.0 + tw + 8.0, 18.0);
+        // A live dot and quiet text, no filled chip.
+        let chip = Rect::new(x, cy - 9.0, 6.0 + 5.0 + tw, 18.0);
         if chip.right() < refresh.x - 4.0 {
-            c.fill(chip, 9.0, pal.green_bg);
-            c.dot(chip.x + 11.0, cy, 3.0, pal.green_dot);
+            c.dot(chip.x + 3.0, cy, 3.0, pal.green_dot);
             c.text(
-                chip.x + 19.0,
+                chip.x + 11.0,
                 cy + 4.0,
                 11.0,
-                Weight::Semibold,
-                pal.green,
+                Weight::Regular,
+                pal.sub,
                 label,
                 Align::Left,
             );
@@ -1002,7 +1055,7 @@ fn compact(vm: &ViewModel, st: &WidgetState, pal: &Palette, m: &dyn Measure) -> 
     c.vline(x + 0.5, cy - 7.0, cy + 7.0, pal.rule);
     x += 1.0 + 9.0;
     let (dot, fg) = if cv.active > 0 {
-        (pal.green_dot, pal.green)
+        (pal.green_dot, pal.muted)
     } else {
         (pal.idle, pal.sub)
     };
@@ -1235,6 +1288,7 @@ mod tests {
             stop,
             name: None,
             context: None,
+            activity: None,
         };
         claude.sessions = vec![
             mk(10, StopState::Running),
@@ -1278,7 +1332,7 @@ mod tests {
         assert_eq!(open.hit_rect(Hit::Sessions(ProviderId::Claude)), Some(toggle));
         assert!(open.texts().any(|t| t == "project-10"));
         assert!(open.texts().any(|t| t == "Stopping project-11…"));
-        assert!(open.texts().any(|t| t == "Couldn't stop project-12"));
+        assert!(open.texts().any(|t| t == "project-12"));
         assert!(open.hit_rect(Hit::SessionConfirm(12)).is_some(), "Retry");
         assert!(open.hit_rect(Hit::SessionStop(11)).is_none(), "no stop while stopping");
 
