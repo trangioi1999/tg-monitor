@@ -198,9 +198,9 @@ pub struct ContextView {
     pub model: Option<String>,
     /// "81% used".
     pub used: String,
-    /// "322.5K / 400K".
+    /// "322.5K / 400K", or "200K window" when only that is known. May be empty.
     pub tokens: String,
-    /// "77.5K".
+    /// "77.5K", or "91%" when the tokens are not known.
     pub free: String,
     /// "2m ago".
     pub updated: String,
@@ -224,8 +224,16 @@ impl ContextView {
             },
             model: c.model.clone(),
             used: format!("{} used", format_percentage(pct)),
-            tokens: format!("{} / {}", format_tokens(c.used_tokens), format_tokens(c.window_tokens)),
-            free: format_tokens(c.window_tokens.saturating_sub(c.used_tokens)),
+            tokens: match (c.used_tokens, c.window_tokens) {
+                (_, 0) => String::new(),
+                (0, window) => format!("{} window", format_tokens(window)),
+                (used, window) => format!("{} / {}", format_tokens(used), format_tokens(window)),
+            },
+            free: if c.used_tokens == 0 || c.window_tokens == 0 {
+                format!("{:.0}%", 100.0 - pct.round())
+            } else {
+                format_tokens(c.window_tokens.saturating_sub(c.used_tokens))
+            },
             updated: if age < Duration::from_secs(60) {
                 "just now".into()
             } else {
@@ -602,7 +610,7 @@ fn row_for(p: &ProviderStatus, now: SystemTime, home: Option<&Path>) -> RowView 
     };
     match &p.usage {
         UsageState::Available { windows, plan, .. } => {
-            // The ring shows the limit closest to running out, not just the first.
+            // The ring shows the first limit (5 hours), or one that is used up.
             let primary = p.usage.primary().unwrap_or(&windows[0]);
             row.tag = plan.as_deref().and_then(|pl| plan_tag(pl, p.display_name));
             row.ring = Some(RingView {
@@ -1188,7 +1196,21 @@ mod tests {
         assert_eq!(level(85.4), ContextLevel::Warn);
         assert_eq!(level(85.6), ContextLevel::High);
 
-        // Only Claude reports context: its sessions get a ring, waiting until known.
+        // Kiro CLI gives a percentage, and the window's size only in some versions.
+        let kiro = |window| {
+            let c = ContextUsage {
+                used_percentage: 9.0,
+                used_tokens: 0,
+                window_tokens: window,
+                ..c.clone()
+            };
+            let v = ContextView::of(&c, now);
+            (v.used, v.tokens, v.free)
+        };
+        assert_eq!(kiro(0), ("9% used".into(), "".into(), "91%".into()));
+        assert_eq!(kiro(200_000), ("9% used".into(), "200K window".into(), "91%".into()));
+
+        // Claude sessions always get a ring, waiting until known. Others only when known.
         let mk = |id| {
             let mut p = status(id, "x", 1, UsageState::NotChecked);
             p.sessions = vec![Session {

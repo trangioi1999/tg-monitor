@@ -165,6 +165,8 @@ fn demo_snapshot(now: SystemTime) -> Snapshot {
         since: since(8),
     });
     snap.providers[1].sessions = vec![session(9120, 72, "api-gateway", "PowerShell")];
+    // Kiro CLI gives the percentage only.
+    snap.providers[1].sessions[0].context = Some(ctx("claude-opus-5.5", 9.0, 0, 0, 1));
     snap.providers[2].sessions = vec![session(7781, 15, "mobile-app", "Antigravity")];
     snap
 }

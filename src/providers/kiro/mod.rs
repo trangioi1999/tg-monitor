@@ -6,6 +6,7 @@
 //! non-interactive use, so failures are reported as Unavailable.
 
 pub mod account;
+pub mod context;
 pub mod usage;
 
 use std::time::{Duration, Instant, SystemTime};

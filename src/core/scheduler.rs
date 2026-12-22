@@ -104,6 +104,8 @@ struct Monitor {
     stops: std::collections::HashMap<u32, PendingStop>,
     /// Tails of running Claude sessions' transcripts: what each is doing.
     transcripts: crate::providers::claude::transcript::Transcripts,
+    /// Kiro CLI's session files: how full each running session's context is.
+    kiro_sessions: crate::providers::kiro::context::Sessions,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +165,7 @@ impl Monitor {
             next_install_check: Instant::now(),
             stops: Default::default(),
             transcripts: crate::providers::claude::transcript::Transcripts::new(),
+            kiro_sessions: Default::default(),
         }
     }
 
@@ -249,6 +252,22 @@ impl Monitor {
                     }
                 })
                 .collect();
+            if status.id == ProviderId::Kiro && !self.settings.kiro.disabled {
+                // Only the CLI's own sessions: the IDE counts as a session too.
+                let is_cli = |s: &Session| {
+                    table
+                        .get(s.pid)
+                        .is_some_and(|p| p.name.to_ascii_lowercase().starts_with("kiro-cli"))
+                };
+                let mut cli: Vec<&mut Session> = sessions.iter_mut().filter(|s| is_cli(s)).collect();
+                let keys: Vec<_> = cli.iter().map(|s| (s.cwd.clone(), s.start_time)).collect();
+                for (s, rec) in cli.iter_mut().zip(self.kiro_sessions.records(&keys)) {
+                    if let Some(rec) = rec {
+                        s.name = rec.name;
+                        s.context = rec.context;
+                    }
+                }
+            }
             sessions.sort_by_key(|s| (s.start_time, s.pid));
             status.activity.active_sessions = sessions.len() as u32;
             status.sessions = sessions;
@@ -357,8 +376,12 @@ impl Monitor {
         }
     }
 
+    /// Whether a polled provider has work in flight. A hidden provider is not
+    /// polled, so its work would never finish here and must not keep the worker awake.
     fn busy(&self) -> bool {
-        self.providers.iter().any(|p| p.is_busy())
+        self.providers
+            .iter()
+            .any(|p| !self.settings.provider(p.descriptor().id).disabled && p.is_busy())
     }
 }
 
@@ -536,6 +559,32 @@ mod tests {
             self.0.lock().unwrap().push(s);
             true
         }
+    }
+
+    #[test]
+    fn a_hidden_provider_does_not_keep_the_worker_awake() {
+        struct Busy;
+        impl Provider for Busy {
+            fn descriptor(&self) -> &'static crate::providers::Descriptor {
+                &crate::providers::claude::DESCRIPTOR
+            }
+            fn poll_usage(&mut self, _: &UsageContext<'_>) -> Option<UsageState> {
+                None
+            }
+            fn is_busy(&self) -> bool {
+                true
+            }
+        }
+        let settings = Settings {
+            record_history: false,
+            ..Settings::default()
+        };
+        let mut m = Monitor::new(settings, std::env::temp_dir());
+        m.providers = vec![Box::new(Busy)];
+        assert!(m.busy());
+        // Hidden while its request is in flight.
+        m.settings.provider_mut(ProviderId::Claude).disabled = true;
+        assert!(!m.busy());
     }
 
     #[test]

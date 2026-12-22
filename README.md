@@ -106,6 +106,11 @@ packaging/macos/bundle.sh target/release/tg-monitor dist/TG-Monitor.app
     model, the tokens used and free, and when it was updated. The numbers come from Claude
     Code's status line after each reply, so reading them uses no tokens. The ring is dashed
     until the session's first reply, or when Claude usage is not connected.
+  - Kiro CLI sessions get the same ring: the percentage Kiro shows above its prompt, read from
+    the session files Kiro CLI keeps in `~/.kiro/sessions` (or `$KIRO_HOME/sessions`). There is
+    nothing to connect. It appears after the session's next reply. Two Kiro CLI sessions in the
+    same folder cannot be told apart, so they show none. Kiro does not document these files; if
+    their format changes, the ring is left out.
 - **Drag** to move the widget. Its position is remembered. If that display is gone, the widget moves back on screen.
 - The **↻** button in the header refreshes usage now.
 - The **gear** button (or a right-click on the widget) opens the menu: size, collapse to pill,
@@ -165,6 +170,8 @@ the widget shows Unavailable instead of guessing.
 - For each Claude session the status line bridge keeps only its name, the context numbers
   (tokens used, window size, percentage), the model name and the process IDs above it, in
   `claude-sessions/` in the app data folder. Files older than 7 days are deleted.
+- For running Kiro CLI sessions it reads Kiro's session files on this machine, and keeps only the
+  title, folder, model and context percentage, in memory. Hiding Kiro in Settings stops this.
 
 ## Troubleshooting
 
