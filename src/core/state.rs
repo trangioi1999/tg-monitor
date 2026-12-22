@@ -97,14 +97,15 @@ pub enum SessionStep {
     Waiting(Option<String>),
 }
 
-/// A session's context window, as Claude Code reported it after its last reply.
+/// A session's context window, as its agent reported it after its last reply.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ContextUsage {
-    /// "Opus", when Claude Code sent it.
+    /// "Opus", when the agent reports it.
     pub model: Option<String>,
-    /// 0–100, as Claude Code computes it (against the auto-compact window).
+    /// 0–100, as the agent computes it (Claude Code: against the auto-compact window).
     pub used_percentage: f64,
-    /// Tokens in the context now, and the model's window size.
+    /// Tokens in the context now, and the model's window size. 0 when the agent
+    /// does not report them (Kiro CLI gives a percentage, and not always the window).
     pub used_tokens: u64,
     pub window_tokens: u64,
     /// Unix seconds of the reply it describes.

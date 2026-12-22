@@ -473,10 +473,10 @@ fn session_line(c: &mut Canvas, id: ProviderId, s: &SessionView, st: &WidgetStat
             if hovered {
                 c.fill(Rect::new(x, y, w, h), 8.0, pal.hover);
             }
-            // Leading badge: the context ring for Claude, else the agent's mark.
+            // Leading badge: the context ring when known, else the agent's mark.
             let lead = Rect::new(x + 6.0, y + (h - 32.0) / 2.0, 32.0, 32.0);
             match &s.context {
-                Some(ring) => context_ring(c, ring, s.pid, st, lead.x, lead.y),
+                Some(ring) => context_ring(c, id, ring, s.pid, st, lead.x, lead.y),
                 None => {
                     let (cx, cy) = (lead.x + 16.0, lead.y + 16.0);
                     c.dot(
@@ -595,11 +595,11 @@ fn activity_line(c: &mut Canvas, id: ProviderId, a: &ActivityView, x: f32, basel
     );
 }
 
-/// Ring colour for a context level: Claude's accent, amber, red. Not green:
+/// Ring colour for a context level: the agent's accent, amber, red. Not green:
 /// green is kept for the live dot, and a green ring beside it read as a status.
-fn level_color(pal: &Palette, level: ContextLevel) -> Rgba {
+fn level_color(pal: &Palette, id: ProviderId, level: ContextLevel) -> Rgba {
     match level {
-        ContextLevel::Ok => pal.claude.accent,
+        ContextLevel::Ok => pal.brand(id).accent,
         ContextLevel::Warn => pal.amber,
         ContextLevel::High => pal.red,
     }
@@ -607,7 +607,7 @@ fn level_color(pal: &Palette, level: ContextLevel) -> Rgba {
 
 /// The 32×32 context button at (x, y): a ring with the percentage inside,
 /// or a dashed ring while nothing is known.
-fn context_ring(c: &mut Canvas, ring: &ContextRing, pid: u32, st: &WidgetState, x: f32, y: f32) {
+fn context_ring(c: &mut Canvas, id: ProviderId, ring: &ContextRing, pid: u32, st: &WidgetState, x: f32, y: f32) {
     let pal = c.pal;
     let r = Rect::new(x, y, 32.0, 32.0);
     let (cx, cy) = (x + 16.0, y + 16.0);
@@ -616,7 +616,7 @@ fn context_ring(c: &mut Canvas, ring: &ContextRing, pid: u32, st: &WidgetState, 
     }
     match ring {
         ContextRing::Known(v) => {
-            c.ring(cx, cy, 12.5, 3.0, v.fraction, level_color(pal, v.level));
+            c.ring(cx, cy, 12.5, 3.0, v.fraction, level_color(pal, id, v.level));
             c.text(
                 cx,
                 cy + 3.4,
@@ -656,11 +656,19 @@ fn context_card(c: &mut Canvas, vm: &ViewModel, st: &WidgetState, top: f32, bott
     else {
         return;
     };
-    let Some(s) = vm.rows.iter().flat_map(|r| &r.sessions).find(|s| s.pid == pid) else {
+    let Some((id, s)) = vm
+        .rows
+        .iter()
+        .flat_map(|r| r.sessions.iter().map(|s| (r.id, s)))
+        .find(|(_, s)| s.pid == pid)
+    else {
         return;
     };
     let Some(ring) = &s.context else { return };
-    const NOTE: &str = "From Claude Code's status line, after each reply. No tokens are used to read it.";
+    let note = match id {
+        ProviderId::Kiro => "From the session file Kiro CLI keeps on this PC. No tokens are used to read it.",
+        _ => "From Claude Code's status line, after each reply. No tokens are used to read it.",
+    };
     const WAITING: &str = "Shows up after Claude's next reply in this session. It comes from Claude Code's status line, so connect Claude in Settings if it never does.";
 
     let x = anchor.x;
@@ -683,7 +691,7 @@ fn context_card(c: &mut Canvas, vm: &ViewModel, st: &WidgetState, top: f32, bott
                         Align::Right,
                     );
                 }
-                let color = level_color(pal, v.level);
+                let color = level_color(pal, id, v.level);
                 k.text(l, y0 + 48.0, 18.0, Weight::Semibold, color, v.used.clone(), Align::Left);
                 k.text(
                     r,
@@ -704,7 +712,7 @@ fn context_card(c: &mut Canvas, vm: &ViewModel, st: &WidgetState, top: f32, bott
                 }
                 y += 10.0;
                 k.rule(l, r, y);
-                paragraph(k, NOTE, 10.5, pal.faint, l, inner, y + 2.0, 14.0)
+                paragraph(k, note, 10.5, pal.faint, l, inner, y + 2.0, 14.0)
             }
             ContextRing::Waiting => paragraph(k, WAITING, 11.0, pal.sub, l, inner, y0 + 28.0, 15.0),
         };
@@ -1389,6 +1397,19 @@ mod tests {
         assert!(!pinned.texts().any(|t| t.ends_with("used")));
         st.toggle_sessions(ProviderId::Claude);
         assert_eq!(st.context, None, "closing the list closes the card");
+    }
+
+    #[test]
+    fn a_kiro_session_shows_its_context() {
+        let mut v = vm_with_sessions();
+        v.rows[0].id = ProviderId::Kiro;
+        let mut st = WidgetState::new(WindowMode::Expanded);
+        st.toggle_sessions(ProviderId::Kiro);
+        st.context = Some(13);
+        let s = build(&v, &st, &DARK, &ApproxMeasure);
+        assert!(s.texts().any(|t| t == "81% used"));
+        assert!(s.texts().any(|t| t.contains("Kiro CLI")), "names its source");
+        assert!(!s.texts().any(|t| t.contains("Claude Code")));
     }
 
     #[test]
